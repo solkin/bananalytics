@@ -331,4 +331,68 @@ class AuthSecurityIntegrationTest {
             TestStorage.stop()
         }
     }
+
+    @Test fun `session cookies set Secure over HTTPS and CORS rejects untrusted origins while keeping same-origin`() = testApplication {
+        api()
+        val inv = invite("cookie@example.test")
+        assertEquals(HttpStatusCode.Created, register("cookie@example.test", inv.token).status)
+
+        // Plain HTTP (local dev): cookie does not require Secure.
+        val httpLogin = client.post("/api/v1/auth/login") {
+            header(HttpHeaders.Host, "localhost:3177")
+            header(HttpHeaders.Origin, "http://localhost:3177")
+            contentType(ContentType.Application.Json)
+            setBody("""{"email":"cookie@example.test","password":"test-password"}""")
+        }
+        assertEquals(HttpStatusCode.OK, httpLogin.status)
+        val httpCookie = httpLogin.headers.getAll(HttpHeaders.SetCookie).orEmpty().single { it.startsWith("session=") }
+        assertTrue(httpCookie.contains("HttpOnly", ignoreCase = true))
+        assertFalse(httpCookie.contains("; Secure", ignoreCase = true), httpCookie)
+
+        // Same-origin HTTPS behind trusted proxy on any alias domain (e.g. bnn.citron.dev):
+        // allowed by CORS and session cookie carries Secure.
+        val httpsLogin = client.post("/api/v1/auth/login") {
+            header(HttpHeaders.Host, "bnn.citron.dev")
+            header(HttpHeaders.XForwardedProto, "https")
+            header(HttpHeaders.Origin, "https://bnn.citron.dev")
+            contentType(ContentType.Application.Json)
+            setBody("""{"email":"cookie@example.test","password":"test-password"}""")
+        }
+        assertEquals(HttpStatusCode.OK, httpsLogin.status, httpsLogin.bodyAsText())
+        val httpsCookie = httpsLogin.headers.getAll(HttpHeaders.SetCookie).orEmpty().single { it.startsWith("session=") }
+        assertTrue(httpsCookie.contains("HttpOnly", ignoreCase = true))
+        assertTrue(httpsCookie.contains("Secure", ignoreCase = true), httpsCookie)
+        assertTrue(httpsCookie.contains("SameSite=Lax", ignoreCase = true), httpsCookie)
+
+        // Logout over HTTPS also emits Secure + HttpOnly on the clearing cookie.
+        val httpsLogout = client.post("/api/v1/auth/logout") {
+            header(HttpHeaders.Host, "bnn.citron.dev")
+            header(HttpHeaders.XForwardedProto, "https")
+            header(HttpHeaders.Origin, "https://bnn.citron.dev")
+        }
+        assertEquals(HttpStatusCode.NoContent, httpsLogout.status)
+        val clearedCookie = httpsLogout.headers.getAll(HttpHeaders.SetCookie).orEmpty().single { it.startsWith("session=;") }
+        assertTrue(clearedCookie.contains("Secure", ignoreCase = true), clearedCookie)
+        assertTrue(clearedCookie.contains("HttpOnly", ignoreCase = true), clearedCookie)
+
+        // Cross-origin request from an arbitrary site is rejected with 403 and never reflects ACAO.
+        val evilPost = client.post("/api/v1/auth/login") {
+            header(HttpHeaders.Host, "bnn.appteka.store")
+            header(HttpHeaders.XForwardedProto, "https")
+            header(HttpHeaders.Origin, "https://evil.example")
+            contentType(ContentType.Application.Json)
+            setBody("""{"email":"cookie@example.test","password":"test-password"}""")
+        }
+        assertEquals(HttpStatusCode.Forbidden, evilPost.status)
+        assertNull(evilPost.headers[HttpHeaders.AccessControlAllowOrigin])
+
+        val evilPreflight = client.options("/api/v1/auth/login") {
+            header(HttpHeaders.Host, "bnn.appteka.store")
+            header(HttpHeaders.XForwardedProto, "https")
+            header(HttpHeaders.Origin, "https://evil.example")
+            header(HttpHeaders.AccessControlRequestMethod, "POST")
+        }
+        assertEquals(HttpStatusCode.Forbidden, evilPreflight.status)
+        assertNull(evilPreflight.headers[HttpHeaders.AccessControlAllowOrigin])
+    }
 }

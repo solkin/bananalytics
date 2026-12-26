@@ -5,6 +5,7 @@ import com.bananalytics.services.AuthService
 import com.bananalytics.services.OutboundProxy
 import io.ktor.http.*
 import io.ktor.server.application.*
+import io.ktor.server.plugins.origin
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
@@ -69,6 +70,10 @@ fun ApplicationCall.getSessionId(): UUID? {
     }
 }
 
+private fun ApplicationCall.isSecureRequest(): Boolean =
+    request.origin.scheme.equals("https", ignoreCase = true) ||
+        AppConfig.baseUrl.startsWith("https://", ignoreCase = true)
+
 fun ApplicationCall.setSessionCookie(sessionId: UUID) {
     response.cookies.append(
         Cookie(
@@ -77,7 +82,7 @@ fun ApplicationCall.setSessionCookie(sessionId: UUID) {
             maxAge = 30 * 24 * 60 * 60, // 30 days
             path = "/",
             httpOnly = true,
-            secure = false, // Set to true in production with HTTPS
+            secure = isSecureRequest(),
             extensions = mapOf("SameSite" to "Lax")
         )
     )
@@ -89,7 +94,10 @@ fun ApplicationCall.clearSessionCookie() {
             name = SESSION_COOKIE,
             value = "",
             maxAge = 0,
-            path = "/"
+            path = "/",
+            httpOnly = true,
+            secure = isSecureRequest(),
+            extensions = mapOf("SameSite" to "Lax")
         )
     )
 }

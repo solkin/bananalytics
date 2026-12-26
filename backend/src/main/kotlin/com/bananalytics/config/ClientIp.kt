@@ -88,6 +88,11 @@ class ClientIpResolver(private val trustedProxies: List<IpCidr>) {
         return clientAddressOf(peerBytes)
     }
 
+    fun isTrustedPeer(call: ApplicationCall): Boolean {
+        val peerBytes = call.request.local.remoteAddress.let(::parseNumericIp) ?: return false
+        return isTrusted(peerBytes)
+    }
+
     private fun isTrusted(address: ByteArray): Boolean =
         trustedProxies.any { it.contains(address) }
 

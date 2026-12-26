@@ -6,11 +6,15 @@ import com.bananalytics.services.AuthRateLimiter
 import com.bananalytics.services.OAuthService
 import io.ktor.http.*
 import io.ktor.server.application.*
+import io.ktor.server.plugins.cors.CORSConfig
 import io.ktor.server.plugins.cors.routing.*
+import io.ktor.server.plugins.mutableOriginConnectionPoint
+import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.net.URI
 import java.time.OffsetDateTime
 import java.time.format.DateTimeParseException
 import java.util.UUID
@@ -56,10 +60,50 @@ fun ApplicationCall.dateRange(defaultDays: Long = 14): Pair<OffsetDateTime, Offs
  * [oauth] is null when BASE_URL cannot name the MCP endpoint; the endpoint and
  * its authorization server are then not served at all.
  */
+/**
+ * Restores the external scheme/port from X-Forwarded-Proto only when the TCP peer is a
+ * trusted reverse proxy, so Ktor's same-origin CORS checks and Secure cookies see HTTPS
+ * behind NPM -> bananalytics-nginx without allowing clients to spoof the header.
+ */
+private fun trustedProxyOriginPlugin(ipResolver: ClientIpResolver) =
+    createApplicationPlugin("TrustedProxyOrigin") {
+        onCall { call ->
+            if (!ipResolver.isTrustedPeer(call)) return@onCall
+            val proto = call.request.headers.getAll(HttpHeaders.XForwardedProto)
+                ?.lastOrNull()
+                ?.substringAfterLast(',')
+                ?.trim()
+                ?.lowercase()
+                ?.takeIf { it == "https" || it == "http" }
+                ?: return@onCall
+
+            val origin = call.mutableOriginConnectionPoint
+            origin.scheme = proto
+            val rawHost = call.request.header(HttpHeaders.Host)?.trim()
+            val hasExplicitPort = rawHost != null && (
+                (rawHost.startsWith('[') && rawHost.contains("]:")) ||
+                    (!rawHost.startsWith('[') && ':' in rawHost)
+                )
+            if (!hasExplicitPort) {
+                origin.serverPort = if (proto == "https") 443 else 80
+            }
+        }
+    }
+
+private fun CORSConfig.allowOriginUrl(rawUrl: String) {
+    val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return
+    val scheme = uri.scheme?.lowercase()?.takeIf { it == "http" || it == "https" } ?: return
+    val host = uri.host?.takeIf { it.isNotBlank() } ?: return
+    val hostWithPort = if (uri.port != -1) "$host:${uri.port}" else host
+    allowHost(hostWithPort, schemes = listOf(scheme))
+}
+
 fun Application.configureRouting(
     oauth: OAuthService? = OAuthService.fromConfig(),
     rateLimiter: AuthRateLimiter = AuthRateLimiter()
 ) {
+    install(trustedProxyOriginPlugin(rateLimiter.ipResolver))
+
     install(CORS) {
         allowMethod(HttpMethod.Options)
         allowMethod(HttpMethod.Get)
@@ -70,15 +114,18 @@ fun Application.configureRouting(
         allowHeader(HttpHeaders.ContentType)
         allowHeader("X-API-Key")
         allowCredentials = true
-        
-        // For development
+
+        // Local Vite / dev frontend origins
         allowHost("localhost:3177")
         allowHost("localhost:3000")
         allowHost("127.0.0.1:3177")
         allowHost("127.0.0.1:3000")
-        
-        // For production (behind reverse proxy, same origin)
-        anyHost()
+
+        // Configured public origin (plus optional comma-separated extras)
+        allowOriginUrl(AppConfig.baseUrl)
+        System.getenv("CORS_ALLOWED_ORIGINS")
+            ?.split(',')
+            ?.forEach(::allowOriginUrl)
     }
 
     routing {
