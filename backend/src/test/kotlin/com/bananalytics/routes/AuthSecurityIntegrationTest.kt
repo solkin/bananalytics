@@ -395,4 +395,35 @@ class AuthSecurityIntegrationTest {
         assertEquals(HttpStatusCode.Forbidden, evilPreflight.status)
         assertNull(evilPreflight.headers[HttpHeaders.AccessControlAllowOrigin])
     }
+
+    @Test fun `changing password revokes all prior sessions and rotates the caller session`() = testApplication {
+        api()
+        val inv = invite("rotate@example.test")
+        val (_, sessionA) = AuthService.register("rotate@example.test", "old-password", "User", inv.token)
+        val (_, sessionB) = AuthService.login("rotate@example.test", "old-password")
+        val otherUserSession = TestDatabase.session("viewer")
+
+        val response = client.post("/api/v1/auth/change-password") {
+            header(HttpHeaders.Host, "bnn.citron.dev")
+            header(HttpHeaders.XForwardedProto, "https")
+            cookie("session", sessionA.toString())
+            contentType(ContentType.Application.Json)
+            setBody("""{"current_password":"old-password","new_password":"new-password"}""")
+        }
+        assertEquals(HttpStatusCode.NoContent, response.status)
+
+        val setCookie = response.headers.getAll(HttpHeaders.SetCookie).orEmpty().single { it.startsWith("session=") }
+        val rotatedSession = setCookie.substringAfter("session=").substringBefore(";")
+        assertNotEquals(sessionA.toString(), rotatedSession)
+        assertNotEquals(sessionB.toString(), rotatedSession)
+        assertTrue(setCookie.contains("HttpOnly", ignoreCase = true))
+        assertTrue(setCookie.contains("Secure", ignoreCase = true))
+        assertTrue(setCookie.contains("SameSite=Lax", ignoreCase = true))
+
+        // Both prior sessions are revoked; the rotated session and unrelated users stay valid.
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/api/v1/auth/me") { cookie("session", sessionA.toString()) }.status)
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/api/v1/auth/me") { cookie("session", sessionB.toString()) }.status)
+        assertEquals(HttpStatusCode.OK, client.get("/api/v1/auth/me") { cookie("session", rotatedSession) }.status)
+        assertEquals(HttpStatusCode.OK, client.get("/api/v1/auth/me") { cookie("session", otherUserSession.toString()) }.status)
+    }
 }

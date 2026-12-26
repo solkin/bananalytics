@@ -131,7 +131,11 @@ object AuthService {
             ?: throw UnauthorizedException("User not found")
     }
 
-    fun changePassword(userId: UUID, email: String, currentPassword: String, newPassword: String) {
+    /**
+     * Changes the user's password, revokes every existing session for the account,
+     * and issues a fresh session ID for the caller so stolen sessions cannot survive.
+     */
+    fun changePassword(userId: UUID, email: String, currentPassword: String, newPassword: String): UUID {
         if (newPassword.length < MIN_PASSWORD_LENGTH) {
             throw BadRequestException("Password must be at least $MIN_PASSWORD_LENGTH characters")
         }
@@ -146,6 +150,13 @@ object AuthService {
         if (!bcryptVerifier.verify(currentPassword.toCharArray(), hash).verified) {
             throw IncorrectPasswordException()
         }
-        UserRepository.updatePassword(userId, bcryptHasher.hashToString(BCRYPT_COST, newPassword.toCharArray()))
+        val newHash = bcryptHasher.hashToString(BCRYPT_COST, newPassword.toCharArray())
+        return transaction {
+            if (!UserRepository.updatePassword(userId, newHash)) {
+                throw UnauthorizedException("User not found")
+            }
+            SessionRepository.deleteByUserId(userId)
+            SessionRepository.create(userId)
+        }
     }
 }

@@ -209,7 +209,7 @@ fun Route.authRoutes(rateLimiter: AuthRateLimiter) {
             }
 
             val request = call.receive<ChangePasswordRequest>()
-            try {
+            val newSessionId = try {
                 dbIO { AuthService.changePassword(
                     UUID.fromString(user.id),
                     user.email,
@@ -223,6 +223,7 @@ fun Route.authRoutes(rateLimiter: AuthRateLimiter) {
             }
 
             rateLimiter.clearChangePasswordFailures(user.id)
+            call.setSessionCookie(newSessionId)
             call.respond(HttpStatusCode.NoContent)
         }
     }
