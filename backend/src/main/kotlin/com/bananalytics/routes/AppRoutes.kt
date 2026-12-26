@@ -663,7 +663,7 @@ fun Route.appRoutes() {
                             is PartData.FileItem -> {
                                 if (part.name == "apk") {
                                     if (apkFile != null) throw BadRequestException("Only one apk part is allowed")
-                                    apkFilename = part.originalFileName ?: "app.apk"
+                                    apkFilename = part.originalFileName.toSafeFilename()
                                     apkFile = part.receiveFile(AppConfig.maxApkBytes, "APK", ".apk")
                                 }
                             }

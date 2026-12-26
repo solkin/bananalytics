@@ -166,6 +166,21 @@ class VersionAccessIntegrationTest {
         assertContentEquals(byteArrayOf(4, 5, 6), objects["apks/${otherVersion.id}.apk"])
     }
 
+    @Test fun `browser APK upload sanitizes filename before storing and serving`() = testApplication {
+        api()
+        val upload = client.put("/api/v1/apps/$app/versions/${ownVersion.id}/apk") {
+            cookie("session", adminSession.toString())
+            setBody(MultiPartFormDataContent(formData {
+                append("apk", "apk bytes".toByteArray(), Headers.build {
+                    append(HttpHeaders.ContentDisposition, "filename=\"../../evil;name.apk\"")
+                })
+            }))
+        }
+        assertEquals(HttpStatusCode.OK, upload.status, upload.bodyAsText())
+        val updated = VersionRepository.findById(app, UUID.fromString(ownVersion.id))!!
+        assertEquals("evilname.apk", updated.apkFilename)
+    }
+
     @Test fun `owned APK and version deletion leave the other app intact`() = testApplication {
         api()
         assertEquals(HttpStatusCode.NoContent, versionRequest(HttpMethod.Delete, app, ownVersion.id, "/apk").status)

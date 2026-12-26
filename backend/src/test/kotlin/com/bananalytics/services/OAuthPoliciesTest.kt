@@ -36,6 +36,7 @@ class OAuthPoliciesTest {
         assertTrue(RedirectUris.matches("http://localhost:1/cb?x=1", "http://localhost:2/cb?x=1"))
         assertFalse(RedirectUris.matches("http://127.0.0.1/callback", "http://127.0.0.1:5/other"))
         assertFalse(RedirectUris.matches("http://127.0.0.1/callback", "http://localhost/callback"))
+        assertFalse(RedirectUris.matches("http://localhost:8080/callback", "http://evil.example@localhost:8080/callback"))
         assertFalse(RedirectUris.matches("https://claude.ai/cb", "https://claude.ai:444/cb"))
         assertFalse(RedirectUris.matches("https://claude.ai/cb", "https://claude.ai/cb/"))
     }

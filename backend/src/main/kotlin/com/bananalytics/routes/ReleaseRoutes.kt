@@ -172,16 +172,6 @@ fun Route.releaseRoutes() {
     }
 }
 
-/**
- * The name a CI job sends is echoed back in `Content-Disposition` when a tester
- * downloads the build, so it is reduced to a plain basename first.
- */
-private fun String?.toSafeFilename(): String {
-    val basename = this?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty()
-    val cleaned = basename.filter { it.isLetterOrDigit() || it in "._- " }.trim().take(200)
-    return cleaned.ifBlank { "app.apk" }
-}
-
 private fun String.toFlag(field: String): Boolean = when (trim().lowercase()) {
     "true", "1", "yes", "on" -> true
     "false", "0", "no", "off" -> false

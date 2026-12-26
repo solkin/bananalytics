@@ -86,6 +86,13 @@ private fun trustedProxyOriginPlugin(ipResolver: ClientIpResolver) =
         }
     }
 
+private val DEV_LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "[::1]")
+
+private fun isLoopbackOrigin(rawUrl: String): Boolean {
+    val host = runCatching { URI(rawUrl.trim()).host?.lowercase() }.getOrNull() ?: return false
+    return host in DEV_LOOPBACK_HOSTS
+}
+
 private fun CORSConfig.allowOriginUrl(rawUrl: String) {
     val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return
     val scheme = uri.scheme?.lowercase()?.takeIf { it == "http" || it == "https" } ?: return
@@ -100,7 +107,10 @@ private fun CORSConfig.allowOriginUrl(rawUrl: String) {
  */
 fun Application.configureRouting(
     oauth: OAuthService? = OAuthService.fromConfig(),
-    rateLimiter: AuthRateLimiter = AuthRateLimiter()
+    rateLimiter: AuthRateLimiter = AuthRateLimiter(),
+    baseUrl: String = AppConfig.baseUrl,
+    allowDevOrigins: Boolean = isLoopbackOrigin(baseUrl) ||
+        System.getenv("CORS_ALLOW_DEV_ORIGINS")?.equals("true", ignoreCase = true) == true
 ) {
     install(trustedProxyOriginPlugin(rateLimiter.ipResolver))
 
@@ -115,14 +125,16 @@ fun Application.configureRouting(
         allowHeader("X-API-Key")
         allowCredentials = true
 
-        // Local Vite / dev frontend origins
-        allowHost("localhost:3177")
-        allowHost("localhost:3000")
-        allowHost("127.0.0.1:3177")
-        allowHost("127.0.0.1:3000")
+        // Local Vite / dev frontend origins (only in local dev or when explicitly enabled)
+        if (allowDevOrigins) {
+            allowHost("localhost:3177")
+            allowHost("localhost:3000")
+            allowHost("127.0.0.1:3177")
+            allowHost("127.0.0.1:3000")
+        }
 
         // Configured public origin (plus optional comma-separated extras)
-        allowOriginUrl(AppConfig.baseUrl)
+        allowOriginUrl(baseUrl)
         System.getenv("CORS_ALLOWED_ORIGINS")
             ?.split(',')
             ?.forEach(::allowOriginUrl)

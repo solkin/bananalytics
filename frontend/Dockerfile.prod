@@ -5,9 +5,8 @@ WORKDIR /app
 
 ARG VITE_API_URL=/api
 
-# Only copy package.json, skip package-lock.json to avoid platform-specific rollup issues
-COPY package.json ./
-RUN npm install
+COPY package.json package-lock.json ./
+RUN npm ci
 
 COPY . .
 RUN npm run build

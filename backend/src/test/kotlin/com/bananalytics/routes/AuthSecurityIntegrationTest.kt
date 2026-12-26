@@ -1,5 +1,8 @@
 package com.bananalytics.routes
 
+import com.bananalytics.config.configureRouting
+import com.bananalytics.config.configureSerialization
+import com.bananalytics.config.configureStatusPages
 import com.bananalytics.models.CrashData
 import com.bananalytics.models.CrashesSubmitRequest
 import com.bananalytics.models.EnvironmentData
@@ -425,5 +428,21 @@ class AuthSecurityIntegrationTest {
         assertEquals(HttpStatusCode.Unauthorized, client.get("/api/v1/auth/me") { cookie("session", sessionB.toString()) }.status)
         assertEquals(HttpStatusCode.OK, client.get("/api/v1/auth/me") { cookie("session", rotatedSession) }.status)
         assertEquals(HttpStatusCode.OK, client.get("/api/v1/auth/me") { cookie("session", otherUserSession.toString()) }.status)
+    }
+
+    @Test fun `production baseUrl does not allow localhost dev CORS origins`() = testApplication {
+        application {
+            configureSerialization()
+            configureStatusPages()
+            configureRouting(baseUrl = "https://bnn.appteka.store")
+        }
+        val response = client.options("/api/v1/auth/login") {
+            header(HttpHeaders.Host, "bnn.appteka.store")
+            header(HttpHeaders.XForwardedProto, "https")
+            header(HttpHeaders.Origin, "http://localhost:3000")
+            header(HttpHeaders.AccessControlRequestMethod, "POST")
+        }
+        assertEquals(HttpStatusCode.Forbidden, response.status)
+        assertNull(response.headers[HttpHeaders.AccessControlAllowOrigin])
     }
 }

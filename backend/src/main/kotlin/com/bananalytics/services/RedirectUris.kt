@@ -36,7 +36,8 @@ object RedirectUris {
         val b = parse(requested) ?: return false
         return a.scheme == "http" && b.scheme == "http" && isLoopback(a) &&
             a.host.equals(b.host, ignoreCase = true) &&
-            a.rawPath == b.rawPath && a.rawQuery == b.rawQuery && b.rawFragment == null
+            a.rawPath == b.rawPath && a.rawQuery == b.rawQuery &&
+            b.rawUserInfo == null && b.rawFragment == null
     }
 
     fun host(value: String): String = parse(value)?.let { it.host ?: it.scheme } ?: value

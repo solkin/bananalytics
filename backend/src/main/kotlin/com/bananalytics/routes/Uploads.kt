@@ -196,3 +196,13 @@ private fun File.isGzip(): Boolean = inputStream().use { stream ->
 }
 
 internal fun mb(bytes: Long): Long = bytes / (1024 * 1024)
+
+/**
+ * The filename an uploader sends is echoed back in `Content-Disposition` when
+ * a tester downloads the build, so it is reduced to a plain basename first.
+ */
+internal fun String?.toSafeFilename(): String {
+    val basename = this?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty()
+    val cleaned = basename.filter { it.isLetterOrDigit() || it in "._- " }.trim().take(200)
+    return cleaned.ifBlank { "app.apk" }
+}
