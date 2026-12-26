@@ -229,11 +229,12 @@ class OAuthService(
             Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII)))
 
-        /** Draft CIMD: an HTTPS URL with a path, nothing that could make two URLs name one client. */
+        /** Draft CIMD: an HTTPS URL on the standard port with a path, nothing that could make two URLs name one client. */
         fun metadataUrl(clientId: String): URI? {
             val uri = try { URI(clientId) } catch (e: java.net.URISyntaxException) { return null }
             val path = uri.rawPath ?: return null
             val valid = uri.scheme == "https" && !uri.host.isNullOrEmpty() && uri.rawUserInfo == null &&
+                (uri.port == -1 || uri.port == 443) &&
                 uri.rawFragment == null && path.length > 1 && path.split('/').none { it == "." || it == ".." }
             return uri.takeIf { valid }
         }
