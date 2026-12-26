@@ -6,6 +6,13 @@ import io.ktor.server.plugins.contentnegotiation.*
 import io.ktor.server.routing.*
 import kotlinx.serialization.json.Json
 
+val ApiJson: Json = Json {
+    prettyPrint = false
+    isLenient = true
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+}
+
 /**
  * Installed at the routing root rather than on the application, so a route can
  * replace it with its own settings — the MCP endpoint needs the protocol's
@@ -14,12 +21,7 @@ import kotlinx.serialization.json.Json
 fun Application.configureSerialization() {
     routing {
         install(ContentNegotiation) {
-            json(Json {
-                prettyPrint = false
-                isLenient = true
-                ignoreUnknownKeys = true
-                encodeDefaults = true
-            })
+            json(ApiJson)
         }
     }
 }

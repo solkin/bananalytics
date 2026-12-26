@@ -17,9 +17,7 @@ object EventService {
         sessionId: String? = null
     ): Int {
         environment.validate()
-        if (events.any { it.name.isBlank() || it.name.length > MAX_EVENT_NAME_LENGTH }) {
-            throw BadRequestException("Event names must contain between 1 and $MAX_EVENT_NAME_LENGTH characters")
-        }
+        events.validateEvents()
         val session = sessionId?.parseUuid("session_id")
         if (events.isEmpty()) return 0
         val deviceInfo = environment.deviceInfo()

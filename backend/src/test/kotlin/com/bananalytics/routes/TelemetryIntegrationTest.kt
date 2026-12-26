@@ -129,4 +129,77 @@ class TelemetryIntegrationTest {
         assertEquals(1L, overview.activity.single().sessions)
         assertEquals(0L, overview.crashFree.single().crashFreeSessions)
     }
+
+    @Test fun `oversized SDK request bodies return 413 and write nothing`() = testApplication {
+        api()
+        val key = ApiKeyRepository.create(app, "SDK", null).apiKey
+        val hugePadding = "x".repeat(MAX_SDK_BODY_BYTES.toInt() + 1024)
+        val eventsBody = """{"environment":{"package_name":"test.app","app_version":1,"device_id":"d","os_version":34,"manufacturer":"M","model":"P","country":"US","language":"en"},"events":[{"name":"$hugePadding","time":1}]}"""
+        val crashesBody = """{"environment":{"package_name":"test.app","app_version":1,"device_id":"d","os_version":34,"manufacturer":"M","model":"P","country":"US","language":"en"},"crashes":[{"timestamp":1,"thread":"main","stacktrace":"$hugePadding"}]}"""
+
+        val eventsResp = client.post("/api/v1/events/submit") {
+            header("X-API-Key", key); contentType(ContentType.Application.Json); setBody(eventsBody)
+        }
+        val crashesResp = client.post("/api/v1/crashes/submit") {
+            header("X-API-Key", key); contentType(ContentType.Application.Json); setBody(crashesBody)
+        }
+        assertEquals(HttpStatusCode.PayloadTooLarge, eventsResp.status)
+        assertEquals(HttpStatusCode.PayloadTooLarge, crashesResp.status)
+        for (table in listOf("events", "crashes", "app_sessions")) assertEquals(0L, TestDatabase.count(table), table)
+    }
+
+    @Test fun `SDK batch and field limits reject abusive payloads with 400`() = testApplication {
+        api()
+        val key = ApiKeyRepository.create(app, "SDK", null).apiKey
+
+        // Too many events in one batch
+        val tooManyEvents = EventsSubmitRequest(null, environment, List(MAX_EVENTS_PER_BATCH + 1) { EventData("e", time = 1L) })
+        assertEquals(HttpStatusCode.BadRequest, client.post("/api/v1/events/submit") {
+            header("X-API-Key", key); contentType(ContentType.Application.Json); setBody(Json.encodeToString(tooManyEvents))
+        }.status)
+
+        // Too many tags on an event
+        val tooManyTags = EventsSubmitRequest(null, environment, listOf(
+            EventData("open", tags = (1..(MAX_MAP_ENTRIES + 1)).associate { "k$it" to "v" }, time = 1L)
+        ))
+        assertEquals(HttpStatusCode.BadRequest, client.post("/api/v1/events/submit") {
+            header("X-API-Key", key); contentType(ContentType.Application.Json); setBody(Json.encodeToString(tooManyTags))
+        }.status)
+
+        // Oversized stacktrace
+        val hugeStacktrace = CrashesSubmitRequest(null, environment, listOf(
+            crash().copy(stacktrace = "java.lang.Error: " + "a".repeat(MAX_STACKTRACE_LENGTH))
+        ))
+        assertEquals(HttpStatusCode.BadRequest, client.post("/api/v1/crashes/submit") {
+            header("X-API-Key", key); contentType(ContentType.Application.Json); setBody(Json.encodeToString(hugeStacktrace))
+        }.status)
+
+        // Too many crashes in one batch
+        val tooManyCrashes = CrashesSubmitRequest(null, environment, List(MAX_CRASHES_PER_BATCH + 1) { crash() })
+        assertEquals(HttpStatusCode.BadRequest, client.post("/api/v1/crashes/submit") {
+            header("X-API-Key", key); contentType(ContentType.Application.Json); setBody(Json.encodeToString(tooManyCrashes))
+        }.status)
+
+        // Too many breadcrumbs
+        val tooManyCrumbs = CrashesSubmitRequest(null, environment, listOf(
+            crash().copy(breadcrumbs = List(MAX_BREADCRUMBS_PER_CRASH + 1) { BreadcrumbData(1L, "m", "c") })
+        ))
+        assertEquals(HttpStatusCode.BadRequest, client.post("/api/v1/crashes/submit") {
+            header("X-API-Key", key); contentType(ContentType.Application.Json); setBody(Json.encodeToString(tooManyCrumbs))
+        }.status)
+
+        // Oversized device field
+        val badEnv = environment.copy(model = "m".repeat(MAX_DEVICE_FIELD_LENGTH + 1))
+        assertEquals(HttpStatusCode.BadRequest, client.post("/api/v1/events/submit") {
+            header("X-API-Key", key); contentType(ContentType.Application.Json)
+            setBody(Json.encodeToString(EventsSubmitRequest(null, badEnv, listOf(EventData("open", time = 1L)))))
+        }.status)
+
+        // Malformed JSON
+        assertEquals(HttpStatusCode.BadRequest, client.post("/api/v1/events/submit") {
+            header("X-API-Key", key); contentType(ContentType.Application.Json); setBody("{not json")
+        }.status)
+
+        for (table in listOf("events", "crashes", "app_sessions")) assertEquals(0L, TestDatabase.count(table), table)
+    }
 }

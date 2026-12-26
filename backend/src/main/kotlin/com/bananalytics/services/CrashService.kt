@@ -19,11 +19,7 @@ object CrashService {
     ): Int {
         environment.validate()
         val session = sessionId?.parseUuid("session_id")
-        crashes.forEach {
-            if (it.thread.length > MAX_CRASH_THREAD_LENGTH) throw BadRequestException("Crash thread must be at most $MAX_CRASH_THREAD_LENGTH characters")
-            if (it.stacktrace.isBlank()) throw BadRequestException("Crash stacktrace must not be empty")
-            it.reportId?.parseUuid("report_id")
-        }
+        crashes.validateCrashes()
         if (crashes.isEmpty()) return 0
         val version = VersionRepository.findByAppAndVersionCode(appId, environment.appVersion)
         if (version?.muteCrashes == true) return 0

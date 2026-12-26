@@ -16,9 +16,6 @@ object RetraceService {
         val error: String?
     )
 
-    // Regex to match exception lines: "ClassName: message" or "prefix: ClassName: message"
-    private val exceptionLineRegex = Regex("""^(.*?)([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*):\s*(.*)$""")
-
     private const val MAX_CACHED_MAPPING_CHARS = 32L * 1024 * 1024
     private const val MAX_CACHED_MAPPINGS = 8
     private val cache = MappingCache<PreparedMapping>(MAX_CACHED_MAPPING_CHARS, MAX_CACHED_MAPPINGS) { it.sourceChars }
@@ -85,28 +82,57 @@ object RetraceService {
     }
 
     /**
-     * Try to deobfuscate class names in exception-style lines
-     * e.g., "ra.c: Some error message" -> "com.example.MyException: Some error message"
+     * Try to deobfuscate class names in exception-style lines in strict O(N) time
+     * (no backtracking regex on untrusted stacktrace input), e.g.,
+     * "ra.c: Some error message" or "Caused by: ra.c: Some error message".
      */
-    private fun deobfuscateExceptionLine(line: String, classMapping: Map<String, String>): String {
+    internal fun deobfuscateExceptionLine(line: String, classMapping: Map<String, String>): String {
         // Skip lines that look like stack frames
         if (line.trimStart().startsWith("at ")) {
             return line
         }
-        
-        val match = exceptionLineRegex.find(line) ?: return line
-        
-        val prefix = match.groupValues[1]
-        val className = match.groupValues[2]
-        val message = match.groupValues[3]
-        
-        val deobfuscatedClass = classMapping[className]
-        
-        return if (deobfuscatedClass != null) {
-            logger.debug("Deobfuscated class: $className -> $deobfuscatedClass")
-            "$prefix$deobfuscatedClass: $message"
-        } else {
-            line
+
+        var searchFrom = 0
+        while (searchFrom < line.length) {
+            val colonIdx = line.indexOf(':', searchFrom)
+            if (colonIdx < 0) return line
+            searchFrom = colonIdx + 1
+
+            var start = colonIdx
+            while (start > 0 && isClassNameChar(line[start - 1])) {
+                start--
+            }
+            if (start == colonIdx) continue
+
+            val candidate = line.substring(start, colonIdx)
+            if (!isQualifiedIdentifier(candidate)) continue
+            if (candidate == "by" && line.substring(0, start).trimStart() == "Caused ") continue
+
+            val deobfuscatedClass = classMapping[candidate] ?: continue
+            logger.debug("Deobfuscated class: {} -> {}", candidate, deobfuscatedClass)
+            val prefix = line.substring(0, start)
+            val message = line.substring(colonIdx + 1).trimStart()
+            return "$prefix$deobfuscatedClass: $message"
         }
+
+        return line
+    }
+
+    private fun isClassNameChar(c: Char): Boolean =
+        c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_' || c == '.' || c == '$'
+
+    private fun isQualifiedIdentifier(value: String): Boolean {
+        if (value.isEmpty()) return false
+        var segmentStart = true
+        for (c in value) {
+            if (c == '.') {
+                if (segmentStart) return false
+                segmentStart = true
+            } else if (segmentStart) {
+                if (c !in 'a'..'z' && c !in 'A'..'Z' && c != '_' && c != '$') return false
+                segmentStart = false
+            }
+        }
+        return !segmentStart
     }
 }
