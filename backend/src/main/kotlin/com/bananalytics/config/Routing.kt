@@ -57,10 +57,6 @@ fun ApplicationCall.dateRange(defaultDays: Long = 14): Pair<OffsetDateTime, Offs
 }
 
 /**
- * [oauth] is null when BASE_URL cannot name the MCP endpoint; the endpoint and
- * its authorization server are then not served at all.
- */
-/**
  * Restores the external scheme/port from X-Forwarded-Proto only when the TCP peer is a
  * trusted reverse proxy, so Ktor's same-origin CORS checks and Secure cookies see HTTPS
  * behind NPM -> bananalytics-nginx without allowing clients to spoof the header.
@@ -98,6 +94,10 @@ private fun CORSConfig.allowOriginUrl(rawUrl: String) {
     allowHost(hostWithPort, schemes = listOf(scheme))
 }
 
+/**
+ * [oauth] is null when BASE_URL cannot name the MCP endpoint; the endpoint and
+ * its authorization server are then not served at all.
+ */
 fun Application.configureRouting(
     oauth: OAuthService? = OAuthService.fromConfig(),
     rateLimiter: AuthRateLimiter = AuthRateLimiter()
