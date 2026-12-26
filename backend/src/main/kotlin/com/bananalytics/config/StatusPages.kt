@@ -32,11 +32,17 @@ class BadRequestException(message: String)
 class PayloadTooLargeException(message: String)
     : ApiException(HttpStatusCode.PayloadTooLarge, "payload_too_large", message)
 
+class TooManyRequestsException(
+    val retryAfterSeconds: Long,
+    message: String = "Too many requests. Please try again later."
+) : ApiException(HttpStatusCode.TooManyRequests, "too_many_requests", message)
+
 /** An error of the OAuth endpoints, answered in the RFC 6749 shape. */
 class OAuthException(
     val error: String,
     val description: String,
-    val statusCode: HttpStatusCode = if (error == "invalid_client") HttpStatusCode.Unauthorized else HttpStatusCode.BadRequest
+    val statusCode: HttpStatusCode = if (error == "invalid_client") HttpStatusCode.Unauthorized else HttpStatusCode.BadRequest,
+    val retryAfterSeconds: Long? = null
 ) : RuntimeException(description)
 
 /**
@@ -49,6 +55,10 @@ private suspend fun ApplicationCall.respondError(status: HttpStatusCode, error: 
 
 fun Application.configureStatusPages() {
     install(StatusPages) {
+        exception<TooManyRequestsException> { call, cause ->
+            call.response.header(HttpHeaders.RetryAfter, cause.retryAfterSeconds.coerceAtLeast(1).toString())
+            call.respondError(cause.statusCode, ErrorResponse(cause.error, cause.message))
+        }
         exception<ApiException> { call, cause ->
             call.respondError(cause.statusCode, ErrorResponse(cause.error, cause.message))
         }
@@ -57,6 +67,9 @@ fun Application.configureStatusPages() {
             call.respondError(HttpStatusCode.BadRequest, ErrorResponse("bad_request", "Malformed request body"))
         }
         exception<OAuthException> { call, cause ->
+            cause.retryAfterSeconds?.let { seconds ->
+                call.response.header(HttpHeaders.RetryAfter, seconds.coerceAtLeast(1).toString())
+            }
             call.respondText(
                 Json.encodeToString(OAuthErrorResponse(cause.error, cause.description)),
                 ContentType.Application.Json,

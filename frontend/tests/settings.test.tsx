@@ -95,3 +95,32 @@ test('an invited person can be cancelled only through a confirmation', async () 
   await act(async () => button(document.querySelector('[role="dialog"]')!, 'Cancel invitation').click())
   assert.deepEqual(calls, ['delete /apps/app/access/a2'])
 })
+
+test('inviting a person grants access directly without calling check-email', async () => {
+  const calls: string[] = []
+  respond(
+    (url, method) => {
+      if (url.endsWith('/access') && method === 'post') {
+        return member({ id: 'a2', user_id: null, user_name: null, user_email: 'new@example.com', role: 'viewer', status: 'invited' })
+      }
+      return url.endsWith('/access') ? [member({})] : {}
+    },
+    calls,
+  )
+  const view = mount(page('/apps/app/settings/people', <PeoplePage />))
+  await view.render()
+  await act(async () => button(view.container, 'Invite people').click())
+  const dialog = document.querySelector('[role="dialog"]')!
+  const input = dialog.querySelector<HTMLInputElement>('input[type="email"]')!
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
+    setter.call(input, 'new@example.com')
+    input.dispatchEvent(new window.Event('input', { bubbles: true }))
+    input.dispatchEvent(new window.FocusEvent('blur', { bubbles: true }))
+  })
+  assert.deepEqual(calls, [])
+  await act(async () => {
+    dialog.querySelector('form')!.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }))
+  })
+  assert.deepEqual(calls, ['post /apps/app/access'])
+})

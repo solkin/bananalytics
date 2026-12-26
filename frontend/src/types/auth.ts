@@ -16,11 +16,6 @@ export interface ConfigResponse {
   smtp_configured: boolean
 }
 
-export interface CheckEmailResponse {
-  exists: boolean
-  smtp_configured: boolean
-}
-
 export interface AppAccess {
   id: string
   app_id: string

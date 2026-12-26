@@ -1,6 +1,7 @@
 package com.bananalytics.repositories
 
 import com.bananalytics.models.*
+import com.bananalytics.services.AuthService
 import org.jetbrains.exposed.sql.*
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.lessEq
@@ -21,11 +22,12 @@ object InvitationRepository {
         expiresInDays: Int = 30
     ): InvitationInfo = transaction {
         val now = OffsetDateTime.now()
+        val normalized = AuthService.normalizeEmail(email)
         val token = generateToken()
         val expiresAt = now.plusDays(expiresInDays.toLong())
 
         val id = Invitations.insertAndGetId {
-            it[Invitations.email] = email.lowercase()
+            it[Invitations.email] = normalized
             it[Invitations.appId] = appId
             it[Invitations.role] = role
             it[Invitations.token] = token
@@ -36,7 +38,7 @@ object InvitationRepository {
 
         InvitationInfo(
             id = id.value,
-            email = email.lowercase(),
+            email = normalized,
             appId = appId,
             role = role,
             token = token,
@@ -54,15 +56,17 @@ object InvitationRepository {
     }
 
     fun findByEmail(email: String): List<InvitationInfo> = transaction {
+        val normalized = AuthService.normalizeEmail(email)
         Invitations.selectAll()
-            .where { Invitations.email eq email.lowercase() }
+            .where { Invitations.email eq normalized }
             .map { it.toInvitationInfo() }
     }
 
     fun findByEmailAndApp(email: String, appId: UUID): InvitationInfo? = transaction {
+        val normalized = AuthService.normalizeEmail(email)
         Invitations.selectAll()
             .where { 
-                (Invitations.email eq email.lowercase()) and 
+                (Invitations.email eq normalized) and 
                 (Invitations.appId eq appId) 
             }
             .singleOrNull()
@@ -89,12 +93,14 @@ object InvitationRepository {
     }
 
     fun deleteByEmail(email: String): Int = transaction {
-        Invitations.deleteWhere { Invitations.email eq email.lowercase() }
+        val normalized = AuthService.normalizeEmail(email)
+        Invitations.deleteWhere { Invitations.email eq normalized }
     }
 
     fun deleteByEmailAndApp(email: String, appId: UUID): Boolean = transaction {
+        val normalized = AuthService.normalizeEmail(email)
         Invitations.deleteWhere { 
-            (Invitations.email eq email.lowercase()) and 
+            (Invitations.email eq normalized) and 
             (Invitations.appId eq appId) 
         } > 0
     }

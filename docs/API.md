@@ -31,24 +31,6 @@ Get server configuration.
 }
 ```
 
-### POST /auth/check-email
-Check if a user with this email exists.
-
-**Request:**
-```json
-{
-  "email": "user@example.com"
-}
-```
-
-**Response:**
-```json
-{
-  "exists": true,
-  "smtp_configured": true
-}
-```
-
 ### GET /auth/invite/{token}
 Get invitation info by token. Used to pre-fill registration form.
 
@@ -61,6 +43,7 @@ Get invitation info by token. Used to pre-fill registration form.
 
 **Errors:**
 - `404` - Invalid or expired invitation
+- `429` - Rate limit exceeded (`Retry-After` header)
 
 ### POST /auth/register
 Register a new user.
@@ -76,10 +59,9 @@ Register a new user.
 ```
 
 **Notes:**
-- Registration is allowed if `registration_enabled` is true, OR if the user has pending invitations
-- `invite_token` is optional — used when registering via invitation link
-- If email matches pending invitations, access is automatically granted to invited projects
-- All pending invitations for this email are processed upon registration
+- Registration is allowed when `registration_enabled` is `true`, OR with a valid `invite_token` matching the email
+- Email addresses are normalized (`trim` + `lowercase`)
+- Rate limited per IP and per email (`429` with `Retry-After`)
 
 **Response:** `201 Created`
 ```json

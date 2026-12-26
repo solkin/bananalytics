@@ -5,18 +5,38 @@ import com.bananalytics.config.NotFoundException
 import com.bananalytics.config.OAuthException
 import com.bananalytics.config.dbIO
 import com.bananalytics.config.getUser
+import com.bananalytics.config.sanitizeForLog
 import com.bananalytics.config.toUUIDOrNull
 import com.bananalytics.models.AuthorizationDecision
 import com.bananalytics.models.AuthorizationRequest
 import com.bananalytics.models.ClientRegistrationRequest
 import com.bananalytics.repositories.OAuthGrantRepository
+import com.bananalytics.services.AuthRateLimiter
 import com.bananalytics.services.OAuthService
 import io.ktor.http.*
 import io.ktor.server.application.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import org.slf4j.LoggerFactory
 import java.util.*
+
+private val logger = LoggerFactory.getLogger("OAuthRoutes")
+
+private inline fun runOAuthRateLimited(endpoint: String, clientIp: String, detail: String = "", check: () -> Unit) {
+    try {
+        check()
+    } catch (e: OAuthException) {
+        if (e.statusCode == HttpStatusCode.TooManyRequests) {
+            if (detail.isEmpty()) {
+                logger.warn("Rate limited {} ip={} retryAfter={}s", endpoint, clientIp, e.retryAfterSeconds)
+            } else {
+                logger.warn("Rate limited {} {} ip={} retryAfter={}s", endpoint, detail, clientIp, e.retryAfterSeconds)
+            }
+        }
+        throw e
+    }
+}
 
 /** Discovery documents. They live at the origin, outside the API prefix. */
 fun Route.oauthDiscoveryRoutes(oauth: OAuthService) {
@@ -29,10 +49,15 @@ fun Route.oauthDiscoveryRoutes(oauth: OAuthService) {
 }
 
 /** The endpoints an OAuth client calls itself, without a person's session. */
-fun Route.oauthClientRoutes(oauth: OAuthService) {
+fun Route.oauthClientRoutes(oauth: OAuthService, rateLimiter: AuthRateLimiter) {
     route("/oauth") {
         post("/register") {
             call.noStore()
+            val client = rateLimiter.ipResolver.resolve(call)
+            runOAuthRateLimited("oauth/register", client.ip) {
+                rateLimiter.checkOAuthRegisterIp(client.rateLimitKey)
+            }
+
             val request = try {
                 call.receive<ClientRegistrationRequest>()
             } catch (e: io.ktor.server.plugins.BadRequestException) {
@@ -42,9 +67,38 @@ fun Route.oauthClientRoutes(oauth: OAuthService) {
         }
         post("/token") {
             call.noStore()
-            call.respond(oauth.token(call.receiveParameters()))
+            val client = rateLimiter.ipResolver.resolve(call)
+            runOAuthRateLimited("oauth/token", client.ip) {
+                rateLimiter.checkOAuthTokenIp(client.rateLimitKey)
+            }
+
+            val parameters = call.receiveParameters()
+            val clientId = parameters["client_id"]?.trim()?.takeIf { it.isNotEmpty() }
+            if (clientId != null) {
+                runOAuthRateLimited("oauth/token", client.ip, "client=${sanitizeForLog(clientId)}") {
+                    rateLimiter.checkOAuthTokenClient(clientId)
+                }
+            }
+
+            val response = try {
+                oauth.token(parameters)
+            } catch (e: OAuthException) {
+                logger.warn(
+                    "Failed OAuth token request error={} client={} ip={}",
+                    e.error,
+                    sanitizeForLog(clientId ?: "-"),
+                    client.ip
+                )
+                throw e
+            }
+            call.respond(response)
         }
         post("/revoke") {
+            val client = rateLimiter.ipResolver.resolve(call)
+            runOAuthRateLimited("oauth/revoke", client.ip) {
+                rateLimiter.checkOAuthRevokeIp(client.rateLimitKey)
+            }
+
             oauth.revoke(call.receiveParameters())
             call.respond(HttpStatusCode.OK)
         }
@@ -52,14 +106,25 @@ fun Route.oauthClientRoutes(oauth: OAuthService) {
 }
 
 /** The consent page and the person's list of connected clients. */
-fun Route.oauthConsentRoutes(oauth: OAuthService) {
+fun Route.oauthConsentRoutes(oauth: OAuthService, rateLimiter: AuthRateLimiter) {
     route("/oauth") {
         post("/authorize/check") {
+            val userId = call.getUser().id
+            val client = rateLimiter.ipResolver.resolve(call)
+            runOAuthRateLimited("oauth/authorize/check", client.ip, "user=$userId") {
+                rateLimiter.checkOAuthAuthorize(client.rateLimitKey, userId)
+            }
+
             call.respond(oauth.check(call.receive<AuthorizationRequest>()))
         }
         post("/authorize") {
-            val userId = UUID.fromString(call.getUser().id)
-            call.respond(oauth.decide(userId, call.receive<AuthorizationDecision>()))
+            val userId = call.getUser().id
+            val client = rateLimiter.ipResolver.resolve(call)
+            runOAuthRateLimited("oauth/authorize", client.ip, "user=$userId") {
+                rateLimiter.checkOAuthAuthorize(client.rateLimitKey, userId)
+            }
+
+            call.respond(oauth.decide(UUID.fromString(userId), call.receive<AuthorizationDecision>()))
         }
         get("/grants") {
             val userId = UUID.fromString(call.getUser().id)

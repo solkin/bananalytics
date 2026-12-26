@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import {
   Avatar,
@@ -10,7 +10,6 @@ import {
   Field,
   Form,
   Input,
-  Notice,
   PageHeader,
   Properties,
   Select,
@@ -21,7 +20,6 @@ import {
 } from '@/ui'
 import type { AppAccess } from '@/types/auth'
 import {
-  checkEmail,
   getAppAccess,
   getInvitationLink,
   grantAccess,
@@ -58,32 +56,14 @@ function InviteDialog({
 }) {
   const [email, setEmail] = useState('')
   const [role, setRole] = useState<string | number>('viewer')
-  const [known, setKnown] = useState<boolean | null>(null)
   const [sending, setSending] = useState(false)
-  const valid = /\S+@\S+\.\S+/.test(email)
-
-  const latestEmail = useRef(email)
-  latestEmail.current = email
-
-  const check = () => {
-    if (!valid) return setKnown(null)
-    const checked = email
-    checkEmail(checked).then(
-      /* Ignored if the address changed while the request was on its way. */
-      (result) => {
-        if (latestEmail.current === checked) setKnown(result.exists)
-      },
-      /* The check only decides which hint to show; granting still works. */
-      () => setKnown(null),
-    )
-  }
+  const valid = /\S+@\S+\.\S+/.test(email.trim())
 
   const submit = async () => {
     if (!valid) return toast.error('Enter a valid email address')
     setSending(true)
     try {
       const access = await grantAccess(appId, email.trim(), String(role))
-      /* The hint check runs on blur, so Enter can submit before it answers. */
       if (access.status === 'invited') {
         toast.success(smtpConfigured ? 'Invitation email sent' : 'Invitation created. Copy the link and share it manually.')
       } else {
@@ -106,31 +86,28 @@ function InviteDialog({
         <>
           <Button onClick={onClose} disabled={sending}>Cancel</Button>
           <Button variant="primary" loading={sending} type="submit" form={INVITE_FORM}>
-            {known === false ? 'Send invitation' : 'Grant access'}
+            Grant access
           </Button>
         </>
       }
     >
       <Form id={INVITE_FORM} onSubmit={submit}>
-        <Field label="Email" required>
+        <Field
+          label="Email"
+          required
+          help={
+            smtpConfigured
+              ? 'Unregistered people will receive an invitation email.'
+              : 'Unregistered people will get an invitation link you can copy and share.'
+          }
+        >
           <Input
             type="email"
             placeholder="user@example.com"
             value={email}
-            onChange={(e) => {
-              setEmail(e.target.value)
-              setKnown(null)
-            }}
-            onBlur={check}
+            onChange={(e) => setEmail(e.target.value)}
           />
         </Field>
-        {known === false && (
-          <Notice title="This person is not registered yet.">
-            {smtpConfigured
-              ? 'An invitation email will be sent, and they get access after registering.'
-              : 'No email goes out because SMTP is not configured. Copy the invitation link and share it manually.'}
-          </Notice>
-        )}
         <Field label="Role" required>
           <Select options={ROLE_OPTIONS} value={role} onChange={setRole} />
         </Field>

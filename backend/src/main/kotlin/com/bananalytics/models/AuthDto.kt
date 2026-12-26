@@ -83,17 +83,6 @@ data class RegisterRequest(
 )
 
 @Serializable
-data class CheckEmailRequest(
-    val email: String
-)
-
-@Serializable
-data class CheckEmailResponse(
-    val exists: Boolean,
-    @SerialName("smtp_configured") val smtpConfigured: Boolean
-)
-
-@Serializable
 data class UpdateProfileRequest(
     val name: String? = null
 )

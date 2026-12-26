@@ -36,7 +36,7 @@ object AccessService {
      * SMTP is configured.
      */
     fun grant(appId: UUID, email: String, role: String, invitedBy: UUID): AccessListItemResponse {
-        val address = email.trim()
+        val address = AuthService.normalizeEmail(email)
         if (address.length > MAX_EMAIL_LENGTH || !EMAIL_SHAPE.matches(address)) {
             throw BadRequestException("Enter a valid email address")
         }

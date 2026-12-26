@@ -2,6 +2,7 @@ package com.bananalytics.config
 
 import com.bananalytics.mcp.mcpRoutes
 import com.bananalytics.routes.*
+import com.bananalytics.services.AuthRateLimiter
 import com.bananalytics.services.OAuthService
 import io.ktor.http.*
 import io.ktor.server.application.*
@@ -55,7 +56,10 @@ fun ApplicationCall.dateRange(defaultDays: Long = 14): Pair<OffsetDateTime, Offs
  * [oauth] is null when BASE_URL cannot name the MCP endpoint; the endpoint and
  * its authorization server are then not served at all.
  */
-fun Application.configureRouting(oauth: OAuthService? = OAuthService.fromConfig()) {
+fun Application.configureRouting(
+    oauth: OAuthService? = OAuthService.fromConfig(),
+    rateLimiter: AuthRateLimiter = AuthRateLimiter()
+) {
     install(CORS) {
         allowMethod(HttpMethod.Options)
         allowMethod(HttpMethod.Get)
@@ -92,7 +96,7 @@ fun Application.configureRouting(oauth: OAuthService? = OAuthService.fromConfig(
 
         route("/api/v1") {
             // Public routes
-            authRoutes()
+            authRoutes(rateLimiter)
             downloadRoutes()
             
             // SDK routes (authenticated by API key)
@@ -105,7 +109,7 @@ fun Application.configureRouting(oauth: OAuthService? = OAuthService.fromConfig(
             uploadRoutes()
 
             // OAuth clients registering and redeeming grants (authenticated per RFC 6749)
-            oauth?.let { oauthClientRoutes(it) }
+            oauth?.let { oauthClientRoutes(it, rateLimiter) }
             
             // Admin routes (authenticated by session)
             authenticated {
@@ -114,7 +118,7 @@ fun Application.configureRouting(oauth: OAuthService? = OAuthService.fromConfig(
                 appRoutes()
                 crashRoutes()
                 eventRoutes()
-                oauth?.let { oauthConsentRoutes(it) }
+                oauth?.let { oauthConsentRoutes(it, rateLimiter) }
             }
         }
     }

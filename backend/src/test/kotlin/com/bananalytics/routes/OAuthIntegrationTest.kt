@@ -8,6 +8,7 @@ import com.bananalytics.models.ClientMetadataDocument
 import com.bananalytics.repositories.AccessTokenRepository
 import com.bananalytics.repositories.SessionRepository
 import com.bananalytics.repositories.UserRepository
+import com.bananalytics.services.AuthRateLimiter
 import com.bananalytics.services.OAuthService
 import com.bananalytics.support.TestDatabase
 import io.ktor.client.request.*
@@ -35,11 +36,11 @@ class OAuthIntegrationTest {
 
     private var metadata: (URI) -> ClientMetadataDocument = { throw OAuthException("invalid_client", "unreachable") }
 
-    private fun ApplicationTestBuilder.server() {
+    private fun ApplicationTestBuilder.server(rateLimiter: AuthRateLimiter = AuthRateLimiter()) {
         application {
             configureSerialization()
             configureStatusPages()
-            configureRouting(OAuthService(ISSUER, RESOURCE) { metadata(it) })
+            configureRouting(OAuthService(ISSUER, RESOURCE) { metadata(it) }, rateLimiter)
         }
     }
 
@@ -378,5 +379,67 @@ class OAuthIntegrationTest {
         val revoked = client.submitForm("/api/v1/oauth/revoke", parametersOf("token" to listOf(tokens.string("refresh_token")), "client_id" to listOf(clientId)))
         assertEquals(HttpStatusCode.OK, revoked.status)
         assertEquals(HttpStatusCode.Unauthorized, mcpStatus(tokens.string("access_token")))
+    }
+
+    @Test fun `oauth token, register and authorize endpoints enforce rate limits with 429 and Retry-After`() = testApplication {
+        val now = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        server(AuthRateLimiter(clock = now::get))
+        val clientId = registeredClient()
+        val (_, session) = person()
+
+        // /oauth/token per-IP limit
+        repeat(AuthRateLimiter.OAUTH_TOKEN_IP_LIMIT) {
+            val resp = client.submitForm("/api/v1/oauth/token", parametersOf("client_id" to listOf("bnc_unknown"))) {
+                header("X-Forwarded-For", "198.51.100.10")
+            }
+            assertEquals(HttpStatusCode.Unauthorized, resp.status)
+        }
+        val tokenLimited = client.submitForm("/api/v1/oauth/token", parametersOf("client_id" to listOf("bnc_unknown"))) {
+            header("X-Forwarded-For", "198.51.100.10")
+        }
+        assertEquals(HttpStatusCode.TooManyRequests, tokenLimited.status)
+        assertNotNull(tokenLimited.headers[HttpHeaders.RetryAfter])
+        assertEquals("temporarily_unavailable", json(tokenLimited.bodyAsText()).string("error"))
+
+        // /oauth/authorize per-user limit even across rotating IPs
+        repeat(AuthRateLimiter.OAUTH_AUTHORIZE_USER_LIMIT) { i ->
+            val resp = client.post("/api/v1/oauth/authorize/check") {
+                header("X-Forwarded-For", "198.51.100.${20 + i}")
+                cookie("session", session.toString())
+                contentType(ContentType.Application.Json)
+                setBody(request(clientId).toString())
+            }
+            assertEquals(HttpStatusCode.OK, resp.status)
+        }
+        val authLimited = client.post("/api/v1/oauth/authorize") {
+            header("X-Forwarded-For", "198.51.100.99")
+            cookie("session", session.toString())
+            contentType(ContentType.Application.Json)
+            setBody(buildJsonObject {
+                put("request", request(clientId))
+                put("approve", true)
+                put("access", "read")
+            }.toString())
+        }
+        assertEquals(HttpStatusCode.TooManyRequests, authLimited.status)
+        assertNotNull(authLimited.headers[HttpHeaders.RetryAfter])
+        assertEquals("temporarily_unavailable", json(authLimited.bodyAsText()).string("error"))
+
+        // /oauth/register per-IP limit
+        repeat(AuthRateLimiter.OAUTH_REGISTER_IP_LIMIT) {
+            val resp = client.post("/api/v1/oauth/register") {
+                header("X-Forwarded-For", "203.0.113.50")
+                contentType(ContentType.Application.Json)
+                setBody("""{"redirect_uris":[]}""")
+            }
+            assertEquals(HttpStatusCode.BadRequest, resp.status)
+        }
+        val regLimited = client.post("/api/v1/oauth/register") {
+            header("X-Forwarded-For", "203.0.113.50")
+            contentType(ContentType.Application.Json)
+            setBody("""{"redirect_uris":["$REDIRECT"]}""")
+        }
+        assertEquals(HttpStatusCode.TooManyRequests, regLimited.status)
+        assertNotNull(regLimited.headers[HttpHeaders.RetryAfter])
     }
 }

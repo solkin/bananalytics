@@ -2,6 +2,7 @@ package com.bananalytics.repositories
 
 import com.bananalytics.models.UserResponse
 import com.bananalytics.models.Users
+import com.bananalytics.services.AuthService
 import com.bananalytics.services.StorageService
 import org.jetbrains.exposed.sql.*
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
@@ -41,24 +42,27 @@ object UserRepository {
     }
 
     fun findByEmail(email: String): UserResponse? = transaction {
+        val normalized = AuthService.normalizeEmail(email)
         Users.selectAll()
-            .where { Users.email eq email.lowercase() }
+            .where { Users.email eq normalized }
             .singleOrNull()
             ?.toUserResponse()
     }
 
     fun getPasswordHash(email: String): String? = transaction {
+        val normalized = AuthService.normalizeEmail(email)
         Users.select(Users.passwordHash)
-            .where { Users.email eq email.lowercase() }
+            .where { Users.email eq normalized }
             .singleOrNull()
             ?.get(Users.passwordHash)
     }
 
     fun create(email: String, passwordHash: String, name: String?): UserResponse = transaction {
         val now = OffsetDateTime.now()
+        val normalized = AuthService.normalizeEmail(email)
 
         val id = Users.insertAndGetId {
-            it[Users.email] = email.lowercase()
+            it[Users.email] = normalized
             it[Users.passwordHash] = passwordHash
             it[Users.name] = name
             it[Users.createdAt] = now
@@ -66,7 +70,7 @@ object UserRepository {
 
         UserResponse(
             id = id.value.toString(),
-            email = email.lowercase(),
+            email = normalized,
             name = name,
             createdAt = now.toString()
         )

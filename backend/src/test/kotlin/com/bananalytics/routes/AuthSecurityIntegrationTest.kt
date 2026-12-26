@@ -1,15 +1,30 @@
 package com.bananalytics.routes
 
+import com.bananalytics.models.CrashData
+import com.bananalytics.models.CrashesSubmitRequest
+import com.bananalytics.models.EnvironmentData
+import com.bananalytics.models.EventData
+import com.bananalytics.models.EventsSubmitRequest
 import com.bananalytics.repositories.*
+import com.bananalytics.services.AuthRateLimiter
+import com.bananalytics.services.AuthService
 import com.bananalytics.support.TestDatabase
 import com.bananalytics.support.TestDatabase.app
+import com.bananalytics.support.TestStorage
+import com.bananalytics.support.apkFixture
 import com.bananalytics.support.api
 import io.ktor.client.request.*
+import io.ktor.client.request.forms.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.server.testing.*
+import kotlinx.io.asSource
+import kotlinx.io.buffered
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.BeforeClass
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.*
 
 class AuthSecurityIntegrationTest {
@@ -82,5 +97,238 @@ class AuthSecurityIntegrationTest {
             assertEquals(HttpStatusCode.Forbidden, response.status, path)
         }
         assertEquals(HttpStatusCode.OK, client.get("/api/v1/apps/$app/distribution") { cookie("session", session.toString()) }.status)
+    }
+
+    @Test fun `check-email endpoint is removed and does not disclose accounts`() = testApplication {
+        api()
+        val response = client.post("/api/v1/auth/check-email") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"email":"owner@example.test"}""")
+        }
+        assertEquals(HttpStatusCode.NotFound, response.status)
+    }
+
+    @Test fun `login normalizes email and locks out rotating-IP brute force across case and spaces`() = testApplication {
+        val now = AtomicLong(1_000_000L)
+        api(AuthRateLimiter(clock = now::get))
+
+        val invitation = invite("victim@example.test")
+        assertEquals(HttpStatusCode.Created, register("  VICTIM@Example.Test ", invitation.token).status)
+
+        val variants = listOf(
+            "victim@example.test",
+            "VICTIM@example.test",
+            "  Victim@Example.Test  ",
+            "victim@EXAMPLE.TEST",
+            " \tViCtIm@example.test "
+        )
+        // 5 failed attempts from 5 distinct proxy IPs trigger per-email lockout.
+        variants.forEachIndexed { index, variant ->
+            val resp = client.post("/api/v1/auth/login") {
+                header("X-Forwarded-For", "198.51.100.${index + 1}")
+                contentType(ContentType.Application.Json)
+                setBody("""{"email":"$variant","password":"wrong-password"}""")
+            }
+            assertEquals(HttpStatusCode.Unauthorized, resp.status, "attempt ${index + 1}")
+        }
+
+        // 6th attempt from yet another IP is rejected with 429 + Retry-After.
+        val locked = client.post("/api/v1/auth/login") {
+            header("X-Forwarded-For", "203.0.113.99")
+            contentType(ContentType.Application.Json)
+            setBody("""{"email":"VICTIM@example.test","password":"test-password"}""")
+        }
+        assertEquals(HttpStatusCode.TooManyRequests, locked.status)
+        val retryAfter = locked.headers[HttpHeaders.RetryAfter]?.toLongOrNull()
+        assertNotNull(retryAfter)
+        assertTrue(retryAfter in 1..15, "Expected Retry-After <= 15s, got $retryAfter")
+
+        // After lockout expires, valid login with mixed case + spaces succeeds and resets failure count.
+        now.addAndGet(15_000L)
+        val ok = client.post("/api/v1/auth/login") {
+            header("X-Forwarded-For", "203.0.113.100")
+            contentType(ContentType.Application.Json)
+            setBody("""{"email":"  ViCtIm@Example.Test ","password":"test-password"}""")
+        }
+        assertEquals(HttpStatusCode.OK, ok.status, ok.bodyAsText())
+
+        // Non-existent emails follow the exact same lockout curve (no enumeration).
+        repeat(AuthRateLimiter.LOGIN_FREE_ATTEMPTS) { index ->
+            val resp = client.post("/api/v1/auth/login") {
+                header("X-Forwarded-For", "198.51.100.${50 + index}")
+                contentType(ContentType.Application.Json)
+                setBody("""{"email":"ghost@example.test","password":"wrong-password"}""")
+            }
+            assertEquals(HttpStatusCode.Unauthorized, resp.status)
+        }
+        val ghostLocked = client.post("/api/v1/auth/login") {
+            header("X-Forwarded-For", "198.51.100.99")
+            contentType(ContentType.Application.Json)
+            setBody("""{"email":"GHOST@example.test","password":"wrong-password"}""")
+        }
+        assertEquals(HttpStatusCode.TooManyRequests, ghostLocked.status)
+        assertNotNull(ghostLocked.headers[HttpHeaders.RetryAfter])
+    }
+
+    @Test fun `per-IP login limit cannot be bypassed with spoofed leftmost X-Forwarded-For`() = testApplication {
+        val now = AtomicLong(1_000_000L)
+        api(AuthRateLimiter(clock = now::get))
+
+        repeat(AuthRateLimiter.LOGIN_IP_LIMIT) { i ->
+            val resp = client.post("/api/v1/auth/login") {
+                // Spoofed left IP changes every request, real rightmost untrusted IP stays constant.
+                header("X-Forwarded-For", "1.2.3.${i + 1}, 51.194.55.205")
+                contentType(ContentType.Application.Json)
+                setBody("""{"email":"spray$i@example.test","password":"wrong"}""")
+            }
+            assertEquals(HttpStatusCode.Unauthorized, resp.status)
+        }
+
+        val limited = client.post("/api/v1/auth/login") {
+            header("X-Forwarded-For", "9.9.9.9, 51.194.55.205")
+            contentType(ContentType.Application.Json)
+            setBody("""{"email":"spray-final@example.test","password":"wrong"}""")
+        }
+        assertEquals(HttpStatusCode.TooManyRequests, limited.status)
+        val retryAfter = limited.headers[HttpHeaders.RetryAfter]?.toLongOrNull()
+        assertNotNull(retryAfter)
+        assertTrue(retryAfter > 0)
+    }
+
+    @Test fun `register and change-password enforce rate limits with 429 and Retry-After`() = testApplication {
+        val now = AtomicLong(1_000_000L)
+        api(AuthRateLimiter(clock = now::get))
+
+        // Per-email register limit (even across rotating IPs and email case variants).
+        repeat(AuthRateLimiter.REGISTER_EMAIL_LIMIT) { i ->
+            val email = if (i % 2 == 0) "target@example.test" else "  TARGET@Example.Test "
+            val resp = client.post("/api/v1/auth/register") {
+                header("X-Forwarded-For", "198.51.100.${i + 1}")
+                contentType(ContentType.Application.Json)
+                setBody("""{"email":"$email","password":"test-password"}""")
+            }
+            assertEquals(HttpStatusCode.BadRequest, resp.status)
+        }
+        val registerEmailLimited = client.post("/api/v1/auth/register") {
+            header("X-Forwarded-For", "198.51.100.99")
+            contentType(ContentType.Application.Json)
+            setBody("""{"email":"Target@Example.Test","password":"test-password"}""")
+        }
+        assertEquals(HttpStatusCode.TooManyRequests, registerEmailLimited.status)
+        assertNotNull(registerEmailLimited.headers[HttpHeaders.RetryAfter])
+
+        // Per-IP register limit across distinct emails.
+        repeat(AuthRateLimiter.REGISTER_IP_LIMIT) { i ->
+            val resp = client.post("/api/v1/auth/register") {
+                header("X-Forwarded-For", "203.0.113.10")
+                contentType(ContentType.Application.Json)
+                setBody("""{"email":"unique$i@example.test","password":"test-password"}""")
+            }
+            assertEquals(HttpStatusCode.BadRequest, resp.status)
+        }
+        val registerIpLimited = client.post("/api/v1/auth/register") {
+            header("X-Forwarded-For", "203.0.113.10")
+            contentType(ContentType.Application.Json)
+            setBody("""{"email":"unique-last@example.test","password":"test-password"}""")
+        }
+        assertEquals(HttpStatusCode.TooManyRequests, registerIpLimited.status)
+        assertNotNull(registerIpLimited.headers[HttpHeaders.RetryAfter])
+
+        // Change-password failure backoff on wrong current password.
+        val inv = invite("pwuser@example.test")
+        val (_, sessionId) = AuthService.register("pwuser@example.test", "correct-pass", "User", inv.token)
+        repeat(AuthRateLimiter.LOGIN_FREE_ATTEMPTS) { i ->
+            val resp = client.post("/api/v1/auth/change-password") {
+                header("X-Forwarded-For", "198.51.100.${100 + i}")
+                cookie("session", sessionId.toString())
+                contentType(ContentType.Application.Json)
+                setBody("""{"current_password":"wrong-pass","new_password":"new-password"}""")
+            }
+            assertEquals(HttpStatusCode.BadRequest, resp.status)
+        }
+        val chgLimited = client.post("/api/v1/auth/change-password") {
+            header("X-Forwarded-For", "198.51.100.200")
+            cookie("session", sessionId.toString())
+            contentType(ContentType.Application.Json)
+            setBody("""{"current_password":"correct-pass","new_password":"new-password"}""")
+        }
+        assertEquals(HttpStatusCode.TooManyRequests, chgLimited.status)
+        assertNotNull(chgLimited.headers[HttpHeaders.RetryAfter])
+
+        // After lockout window, valid password change succeeds.
+        now.addAndGet(15_000L)
+        val chgOk = client.post("/api/v1/auth/change-password") {
+            header("X-Forwarded-For", "198.51.100.201")
+            cookie("session", sessionId.toString())
+            contentType(ContentType.Application.Json)
+            setBody("""{"current_password":"correct-pass","new_password":"new-password"}""")
+        }
+        assertEquals(HttpStatusCode.NoContent, chgOk.status)
+    }
+
+    @Test fun `SDK telemetry and CI release uploads are unaffected by auth rate limits`() = testApplication {
+        TestStorage.start()
+        try {
+            api(AuthRateLimiter())
+            val blockedIp = "51.194.55.205"
+
+            // Exhaust auth login IP limit first.
+            repeat(AuthRateLimiter.LOGIN_IP_LIMIT) { i ->
+                client.post("/api/v1/auth/login") {
+                    header("X-Forwarded-For", blockedIp)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"email":"u$i@example.test","password":"wrong"}""")
+                }
+            }
+            assertEquals(
+                HttpStatusCode.TooManyRequests,
+                client.post("/api/v1/auth/login") {
+                    header("X-Forwarded-For", blockedIp)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"email":"extra@example.test","password":"wrong"}""")
+                }.status
+            )
+
+            // SDK events & crashes from the same IP still pass freely.
+            val sdkKey = ApiKeyRepository.create(app, "SDK", null).apiKey
+            val env = EnvironmentData("test.app", 1, "1.0", "dev-1", 34, "Acme", "Phone", "US", "en")
+            val eventsResp = client.post("/api/v1/events/submit") {
+                header("X-Forwarded-For", blockedIp)
+                header("X-API-Key", sdkKey)
+                contentType(ContentType.Application.Json)
+                setBody(Json.encodeToString(EventsSubmitRequest(UUID.randomUUID().toString(), env, listOf(EventData("open", time = 1L)))))
+            }
+            assertEquals(HttpStatusCode.OK, eventsResp.status)
+
+            val crashesResp = client.post("/api/v1/crashes/submit") {
+                header("X-Forwarded-For", blockedIp)
+                header("X-API-Key", sdkKey)
+                contentType(ContentType.Application.Json)
+                setBody(Json.encodeToString(CrashesSubmitRequest(UUID.randomUUID().toString(), env, listOf(
+                    CrashData(1L, "main", "java.lang.RuntimeException: boom\n\tat test.App.run(App.kt:1)", reportId = UUID.randomUUID().toString())
+                ))))
+            }
+            assertEquals(HttpStatusCode.OK, crashesResp.status)
+
+            // CI release upload from the same IP still passes freely.
+            val uploadKey = ApiKeyRepository.create(app, "CI", null, ApiKeyRepository.SCOPE_UPLOAD).apiKey
+            val apk = apkFixture(4096)
+            try {
+                val releaseResp = client.post("/api/v1/releases") {
+                    header("X-Forwarded-For", blockedIp)
+                    header("X-API-Key", uploadKey)
+                    setBody(MultiPartFormDataContent(formData {
+                        append("apk", InputProvider(apk.length()) { apk.inputStream().asSource().buffered() }, Headers.build {
+                            append(HttpHeaders.ContentDisposition, "filename=app.apk")
+                        })
+                    }))
+                }
+                assertEquals(HttpStatusCode.Created, releaseResp.status, releaseResp.bodyAsText())
+            } finally {
+                apk.delete()
+            }
+        } finally {
+            TestStorage.stop()
+        }
     }
 }

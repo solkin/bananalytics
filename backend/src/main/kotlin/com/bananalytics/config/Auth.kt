@@ -17,7 +17,7 @@ import java.util.*
 
 object AppConfig {
     val registrationEnabled: Boolean by lazy {
-        System.getenv("REGISTRATION_ENABLED")?.lowercase() != "false"
+        System.getenv("REGISTRATION_ENABLED")?.equals("true", ignoreCase = true) == true
     }
 
     /** Public origin used for links handed out to people and to CI. */

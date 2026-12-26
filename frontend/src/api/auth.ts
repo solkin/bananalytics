@@ -1,13 +1,8 @@
 import api from './client'
-import type { AuthResponse, ConfigResponse, User, AppAccess, CheckEmailResponse } from '@/types/auth'
+import type { AuthResponse, ConfigResponse, User, AppAccess } from '@/types/auth'
 
 export async function getConfig(): Promise<ConfigResponse> {
   const response = await api.get<ConfigResponse>('/auth/config')
-  return response.data
-}
-
-export async function checkEmail(email: string): Promise<CheckEmailResponse> {
-  const response = await api.post<CheckEmailResponse>('/auth/check-email', { email })
   return response.data
 }
 

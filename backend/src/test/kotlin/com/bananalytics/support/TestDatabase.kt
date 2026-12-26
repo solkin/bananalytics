@@ -2,6 +2,7 @@ package com.bananalytics.support
 
 import com.bananalytics.config.*
 import com.bananalytics.repositories.*
+import com.bananalytics.services.AuthRateLimiter
 import io.ktor.server.testing.ApplicationTestBuilder
 import org.jetbrains.exposed.sql.Database
 import org.jetbrains.exposed.sql.transactions.transaction
@@ -42,6 +43,6 @@ object TestDatabase {
     }
 }
 
-fun ApplicationTestBuilder.api() {
-    application { configureSerialization(); configureStatusPages(); configureRouting() }
+fun ApplicationTestBuilder.api(rateLimiter: AuthRateLimiter = AuthRateLimiter()) {
+    application { configureSerialization(); configureStatusPages(); configureRouting(rateLimiter = rateLimiter) }
 }
