@@ -7,6 +7,7 @@ import com.bananalytics.support.TestDatabase
 import com.bananalytics.support.TestDatabase.app
 import com.bananalytics.support.api
 import io.ktor.client.request.*
+import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.server.testing.*
 import kotlinx.serialization.encodeToString
@@ -201,5 +202,22 @@ class TelemetryIntegrationTest {
         }.status)
 
         for (table in listOf("events", "crashes", "app_sessions")) assertEquals(0L, TestDatabase.count(table), table)
+    }
+
+    @Test fun `event list endpoints clamp page and pageSize to safe bounds`() = testApplication {
+        api()
+        val session = TestDatabase.session("viewer")
+        EventService.processEvents(app, environment, listOf(EventData("open", time = System.currentTimeMillis())))
+
+        for (path in listOf(
+            "/api/v1/apps/$app/events?page=-5&pageSize=999999",
+            "/api/v1/apps/$app/events/by-name/open?page=0&pageSize=50000"
+        )) {
+            val response = client.get(path) { cookie("session", session.toString()) }
+            assertEquals(HttpStatusCode.OK, response.status, path)
+            val json = Json.parseToJsonElement(response.bodyAsText()) as kotlinx.serialization.json.JsonObject
+            assertEquals(1, (json["page"] as kotlinx.serialization.json.JsonPrimitive).content.toInt(), path)
+            assertEquals(100, (json["pageSize"] as kotlinx.serialization.json.JsonPrimitive).content.toInt(), path)
+        }
     }
 }

@@ -77,7 +77,7 @@ object ApkManifestParser {
         }
     }
 
-    private fun parse(bytes: ByteArray): ApkManifest? {
+    internal fun parse(bytes: ByteArray): ApkManifest? {
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         if (bytes.size < 8 || u16(buf, 0) != CHUNK_XML) return null
 
@@ -88,10 +88,10 @@ object ApkManifestParser {
             val type = u16(buf, offset)
             val headerSize = u16(buf, offset + 2)
             val size = buf.getInt(offset + 4)
-            if (size < 8 || headerSize < 8 || offset + size > bytes.size) return null
+            if (size < 8 || headerSize < 8 || headerSize > size || size > bytes.size - offset) return null
 
             when (type) {
-                CHUNK_STRING_POOL -> strings = readStringPool(buf, offset, headerSize)
+                CHUNK_STRING_POOL -> strings = readStringPool(buf, offset, headerSize, offset + size)
                 CHUNK_START_ELEMENT -> {
                     // In a manifest the root element comes first, but skip past
                     // anything unexpected rather than giving up on it.
@@ -107,43 +107,65 @@ object ApkManifestParser {
         return null
     }
 
-    private fun readStringPool(buf: ByteBuffer, chunkStart: Int, headerSize: Int): List<String> {
+    private fun readStringPool(buf: ByteBuffer, chunkStart: Int, headerSize: Int, chunkEnd: Int): List<String> {
+        if (chunkEnd - chunkStart < 28) return emptyList()
         val stringCount = buf.getInt(chunkStart + 8)
         val flags = buf.getInt(chunkStart + 16)
         val stringsStart = buf.getInt(chunkStart + 20)
         if (stringCount <= 0 || stringCount > MAX_POOL_STRINGS) return emptyList()
+        if (stringsStart < headerSize || stringsStart > chunkEnd - chunkStart) return emptyList()
 
         val utf8 = (flags and UTF8_FLAG) != 0
         val offsetsStart = chunkStart + headerSize
+        if (offsetsStart.toLong() + stringCount.toLong() * 4L > chunkEnd.toLong()) {
+            throw IllegalArgumentException("String pool offset table exceeds chunk bounds")
+        }
 
         return (0 until stringCount).map { i ->
-            val at = chunkStart + stringsStart + buf.getInt(offsetsStart + i * 4)
-            if (utf8) readUtf8(buf, at) else readUtf16(buf, at)
+            val relOffset = buf.getInt(offsetsStart + i * 4)
+            val atLong = chunkStart.toLong() + stringsStart.toLong() + relOffset.toLong()
+            if (relOffset < 0 || atLong < chunkStart.toLong() || atLong >= chunkEnd.toLong()) {
+                throw IllegalArgumentException("String offset out of bounds")
+            }
+            val at = atLong.toInt()
+            if (utf8) readUtf8(buf, at, chunkEnd) else readUtf16(buf, at, chunkEnd)
         }
     }
 
     /** Lengths carry a continuation bit: one unit normally, two when set. */
-    private fun readUtf16(buf: ByteBuffer, at: Int): String {
+    private fun readUtf16(buf: ByteBuffer, at: Int, limit: Int): String {
         var p = at
+        if (p + 2 > limit) throw IllegalArgumentException("Truncated UTF-16 string length")
         var length = u16(buf, p)
         p += 2
         if (length and 0x8000 != 0) {
+            if (p + 2 > limit) throw IllegalArgumentException("Truncated UTF-16 extended string length")
             length = ((length and 0x7FFF) shl 16) or u16(buf, p)
             p += 2
+        }
+        val remainingChars = (limit - p) / 2
+        if (length < 0 || length > remainingChars) {
+            throw IllegalArgumentException("UTF-16 string length $length exceeds manifest bounds")
         }
         val chars = CharArray(length) { i -> u16(buf, p + i * 2).toChar() }
         return String(chars)
     }
 
-    private fun readUtf8(buf: ByteBuffer, at: Int): String {
+    private fun readUtf8(buf: ByteBuffer, at: Int, limit: Int): String {
         var p = at
+        if (p >= limit) throw IllegalArgumentException("Truncated UTF-8 string header")
         // Character count comes first and is of no use to us — skip it.
         p += if (u8(buf, p) and 0x80 != 0) 2 else 1
+        if (p >= limit) throw IllegalArgumentException("Truncated UTF-8 byte length")
         var byteLength = u8(buf, p)
         p += 1
         if (byteLength and 0x80 != 0) {
+            if (p >= limit) throw IllegalArgumentException("Truncated UTF-8 extended byte length")
             byteLength = ((byteLength and 0x7F) shl 8) or u8(buf, p)
             p += 1
+        }
+        if (byteLength < 0 || byteLength > limit - p) {
+            throw IllegalArgumentException("UTF-8 string length $byteLength exceeds manifest bounds")
         }
         val bytes = ByteArray(byteLength) { i -> buf.get(p + i) }
         return String(bytes, Charsets.UTF_8)

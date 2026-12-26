@@ -2,6 +2,7 @@ package com.bananalytics.routes
 
 import com.bananalytics.config.BadRequestException
 import com.bananalytics.config.PayloadTooLargeException
+import com.bananalytics.services.StorageService
 import io.ktor.http.*
 import io.ktor.http.content.*
 import io.ktor.server.application.*
@@ -10,6 +11,8 @@ import io.ktor.utils.io.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
+import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
 private const val COPY_BUFFER_SIZE = 64 * 1024
@@ -51,13 +54,30 @@ internal suspend fun ApplicationCall.receiveBodyFile(limit: Long, what: String, 
  * Turns a received mapping into the gzipped file that storage wants, taking
  * ownership of this file. Returns null for an empty one.
  */
-internal suspend fun File.toStoredMapping(): File? {
+internal suspend fun File.toStoredMapping(
+    maxUncompressedBytes: Long = StorageService.MAX_UNCOMPRESSED_MAPPING_BYTES
+): File? {
     if (length() == 0L) {
         delete()
         return null
     }
     if (isGzip()) {
+        val uncompressedBytes = try {
+            measureGzipUncompressedSize(maxUncompressedBytes)
+        } catch (e: Throwable) {
+            delete()
+            throw e
+        }
+        if (uncompressedBytes == 0L) {
+            delete()
+            return null
+        }
         return this
+    }
+
+    if (length() > maxUncompressedBytes) {
+        delete()
+        throw PayloadTooLargeException("Mapping file exceeds the ${mb(maxUncompressedBytes)} MB limit")
     }
 
     // Arrived as plain text, so it is compressed here and the original dropped.
@@ -66,6 +86,28 @@ internal suspend fun File.toStoredMapping(): File? {
     } finally {
         delete()
     }
+}
+
+private suspend fun File.measureGzipUncompressedSize(maxUncompressedBytes: Long): Long = withContext(Dispatchers.IO) {
+    val buffer = ByteArray(COPY_BUFFER_SIZE)
+    var total = 0L
+    try {
+        GZIPInputStream(inputStream().buffered()).use { gzip ->
+            while (true) {
+                val read = gzip.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > maxUncompressedBytes) {
+                    throw PayloadTooLargeException(
+                        "Decompressed mapping file exceeds the ${mb(maxUncompressedBytes)} MB limit"
+                    )
+                }
+            }
+        }
+    } catch (e: IOException) {
+        throw BadRequestException("Mapping file is not valid gzip")
+    }
+    total
 }
 
 /**

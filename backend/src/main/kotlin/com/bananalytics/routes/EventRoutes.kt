@@ -95,8 +95,8 @@ fun Route.eventRoutes() {
         call.requireAnalyticsAccess(appId, user)
 
         val versionCode = call.request.queryParameters["version"]?.toLongOrNull()
-        val page = call.request.queryParameters["page"]?.toIntOrNull() ?: 1
-        val pageSize = call.request.queryParameters["pageSize"]?.toIntOrNull() ?: 50
+        val page = (call.request.queryParameters["page"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
+        val pageSize = (call.request.queryParameters["pageSize"]?.toIntOrNull() ?: 50).coerceIn(1, 100)
         val fromTime = call.request.queryParameters["from"]?.toOffsetDateTimeOrNull()
         val toTime = call.request.queryParameters["to"]?.toOffsetDateTimeOrNull()
 
@@ -163,8 +163,8 @@ fun Route.eventRoutes() {
         val versionCode = call.request.queryParameters["version"]?.toLongOrNull()
         val fromTime = call.request.queryParameters["from"]?.toOffsetDateTimeOrNull()
         val toTime = call.request.queryParameters["to"]?.toOffsetDateTimeOrNull()
-        val page = call.request.queryParameters["page"]?.toIntOrNull() ?: 1
-        val pageSize = call.request.queryParameters["pageSize"]?.toIntOrNull() ?: 50
+        val page = (call.request.queryParameters["page"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
+        val pageSize = (call.request.queryParameters["pageSize"]?.toIntOrNull() ?: 50).coerceIn(1, 100)
 
         val result = dbIO {
             EventRepository.findByAppId(

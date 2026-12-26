@@ -1,5 +1,6 @@
 package com.bananalytics.services
 
+import com.bananalytics.config.PayloadTooLargeException
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider
 import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration
@@ -9,6 +10,7 @@ import software.amazon.awssdk.regions.Region
 import software.amazon.awssdk.services.s3.S3Client
 import software.amazon.awssdk.services.s3.model.*
 import org.slf4j.LoggerFactory
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.net.URI
@@ -24,6 +26,9 @@ object StorageService {
     private const val APK_CONTENT_TYPE = "application/vnd.android.package-archive"
     private const val MAPPING_CONTENT_TYPE = "application/gzip"
     private const val GZIP_SUFFIX = ".gz"
+
+    /** Ceiling on the uncompressed text of an R8/ProGuard mapping file (guards against gzip bombs). */
+    const val MAX_UNCOMPRESSED_MAPPING_BYTES = 128L * 1024 * 1024
 
     /** S3 accepts at most this many keys in one list page or delete request. */
     private const val MAX_KEYS_PER_REQUEST = 1000
@@ -107,10 +112,35 @@ object StorageService {
         }
 
         return if (key.endsWith(GZIP_SUFFIX)) {
-            GZIPInputStream(bytes.inputStream()).bufferedReader().use { it.readText() }
+            decompressMappingBounded(bytes, MAX_UNCOMPRESSED_MAPPING_BYTES)
         } else {
+            if (bytes.size.toLong() > MAX_UNCOMPRESSED_MAPPING_BYTES) {
+                throw PayloadTooLargeException(
+                    "Mapping file exceeds the ${MAX_UNCOMPRESSED_MAPPING_BYTES / (1024 * 1024)} MB limit"
+                )
+            }
             String(bytes, Charsets.UTF_8)
         }
+    }
+
+    internal fun decompressMappingBounded(gzipBytes: ByteArray, maxBytes: Long): String {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        GZIPInputStream(gzipBytes.inputStream()).use { gzip ->
+            while (true) {
+                val read = gzip.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw PayloadTooLargeException(
+                        "Decompressed mapping file exceeds the ${maxBytes / (1024 * 1024)} MB limit"
+                    )
+                }
+                out.write(buffer, 0, read)
+            }
+        }
+        return out.toString(Charsets.UTF_8)
     }
 
     // APK Storage

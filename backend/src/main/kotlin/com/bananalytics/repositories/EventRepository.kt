@@ -55,7 +55,7 @@ object EventRepository {
         val total = eventCount(appId, eventName, versionCode, fromTime, toTime)
         val items = query
             .orderBy(Events.createdAt, SortOrder.DESC)
-            .limit(pageSize).offset(((page - 1) * pageSize).toLong())
+            .limit(pageSize).offset((page.toLong() - 1) * pageSize)
             .map { it.toEventResponse() }
 
         PaginatedResponse(items, total, page, pageSize)
@@ -139,7 +139,7 @@ object EventRepository {
         val total = eventCount(appId, eventName, versionCode, fromTime, toTime)
         val items = query
             .orderBy(Events.createdAt, SortOrder.DESC)
-            .limit(pageSize).offset(((page - 1) * pageSize).toLong())
+            .limit(pageSize).offset((page.toLong() - 1) * pageSize)
             .map { it.toEventResponse() }
 
         PaginatedResponse(items, total, page, pageSize)
