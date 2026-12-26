@@ -12,6 +12,7 @@ import com.bananalytics.repositories.VersionRepository
 import com.bananalytics.services.AccessService
 import com.bananalytics.services.ApiKeyService
 import com.bananalytics.services.AppService
+import com.bananalytics.services.AuthService
 import com.bananalytics.services.EmailService
 import com.bananalytics.services.VersionService
 import io.ktor.http.*
@@ -792,12 +793,28 @@ fun Route.appRoutes() {
             val version = dbIO { VersionRepository.findById(appId, versionId) }
                 ?: throw NotFoundException("Version not found")
 
+            val request = call.receive<NotifyTestersRequest>()
+            val recipients = request.emails
+                .map(AuthService::normalizeEmail)
+                .filter { it.isNotEmpty() }
+                .distinct()
+
+            if (recipients.isNotEmpty()) {
+                val allowedEmails = dbIO {
+                    AppAccessRepository.findByAppId(appId)
+                        .map { AuthService.normalizeEmail(it.userEmail) }
+                        .toSet()
+                }
+                if (recipients.any { it !in allowedEmails }) {
+                    throw BadRequestException("Recipients must be members of this app")
+                }
+            }
+
             if (!EmailService.isConfigured) {
                 throw BadRequestException("SMTP is not configured")
             }
 
-            val request = call.receive<NotifyTestersRequest>()
-            if (request.emails.isEmpty()) {
+            if (recipients.isEmpty()) {
                 call.respond(NotifyTestersResponse(sent = 0, failed = 0))
                 return@post
             }
@@ -808,7 +825,7 @@ fun Route.appRoutes() {
             var sent = 0
             var failed = 0
 
-            for (email in request.emails) {
+            recipients.forEachIndexed { index, email ->
                 val success = dbIO { EmailService.sendNewVersionEmail(
                     toEmail = email,
                     appId = appId.toString(),
@@ -823,7 +840,7 @@ fun Route.appRoutes() {
                     failed++
                 }
                 // Throttle: wait 500ms between emails to avoid overloading SMTP
-                if (request.emails.indexOf(email) < request.emails.size - 1) {
+                if (index < recipients.size - 1) {
                     delay(500)
                 }
             }

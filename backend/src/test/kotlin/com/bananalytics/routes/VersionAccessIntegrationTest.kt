@@ -200,6 +200,36 @@ class VersionAccessIntegrationTest {
             versionRequest(HttpMethod.Post, app, ownVersion.id, "/notify-testers").status)
     }
 
+    @Test fun `notify-testers rejects recipients who are not members of the app`() = testApplication {
+        api()
+        val outsider = client.post("/api/v1/apps/$app/versions/${ownVersion.id}/notify-testers") {
+            cookie("session", adminSession.toString())
+            contentType(ContentType.Application.Json)
+            setBody("""{"emails":["outsider@evil.example"]}""")
+        }
+        assertEquals(HttpStatusCode.BadRequest, outsider.status)
+        assertTrue(outsider.bodyAsText().contains("members"), outsider.bodyAsText())
+
+        val mixed = client.post("/api/v1/apps/$app/versions/${ownVersion.id}/notify-testers") {
+            cookie("session", adminSession.toString())
+            contentType(ContentType.Application.Json)
+            setBody("""{"emails":["tester@example.test","outsider@evil.example"]}""")
+        }
+        assertEquals(HttpStatusCode.BadRequest, mixed.status)
+        assertTrue(mixed.bodyAsText().contains("members"), mixed.bodyAsText())
+
+        // Valid member emails pass membership validation and proceed to SMTP check.
+        val validMember = client.post("/api/v1/apps/$app/versions/${ownVersion.id}/notify-testers") {
+            cookie("session", adminSession.toString())
+            contentType(ContentType.Application.Json)
+            setBody("""{"emails":["  TESTER@Example.Test ","tester@example.test"]}""")
+        }
+        if (!EmailService.isConfigured) {
+            assertEquals(HttpStatusCode.BadRequest, validMember.status)
+            assertTrue(validMember.bodyAsText().contains("SMTP"), validMember.bodyAsText())
+        }
+    }
+
     @Test fun `crash group version names come only from the app that owns the group`() = testApplication {
         api()
         val groupId = UUID.randomUUID()
