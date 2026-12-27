@@ -10,24 +10,22 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.net.Authenticator
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.PasswordAuthentication
-import java.net.ProxySelector
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.UnknownHostException
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
 import java.time.Duration
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import org.slf4j.LoggerFactory
 
 /** Where the metadata of a client identified by a URL comes from. */
 fun interface ClientMetadataSource {
@@ -51,13 +49,7 @@ class HttpClientMetadataSource(
     private val resolveHost: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() },
     private val sslSocketFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
 ) : ClientMetadataSource {
-    private val proxyClient: HttpClient? = proxy?.let {
-        HttpClient.newBuilder()
-            .followRedirects(HttpClient.Redirect.NEVER)
-            .connectTimeout(TIMEOUT)
-            .apply { useProxy(it) }
-            .build()
-    }
+    private val logger = LoggerFactory.getLogger(HttpClientMetadataSource::class.java)
     private val json = Json { ignoreUnknownKeys = true }
     private val cache = ConcurrentHashMap<URI, Pair<Long, ClientMetadataDocument>>()
 
@@ -76,6 +68,7 @@ class HttpClientMetadataSource(
         val port = if (clientId.port == -1) HTTPS_PORT else clientId.port
         if (port != HTTPS_PORT) throw invalid("client_id must use the standard HTTPS port")
         val host = clientId.host?.takeIf { it.isNotBlank() } ?: throw invalid("client_id has no host")
+        val target = requestTarget(clientId, host)
 
         val addresses = try {
             resolveHost(host)
@@ -85,8 +78,8 @@ class HttpClientMetadataSource(
         if (addresses.isEmpty()) throw invalid("client_id host does not resolve")
         if (addresses.any(::isInternal)) throw invalid("client_id must point to a public host")
 
-        val body = if (proxyClient != null) {
-            fetchViaProxy(proxyClient, clientId)
+        val body = if (proxy != null) {
+            fetchViaProxy(proxy, host, port, target)
         } else {
             fetchDirectPinned(clientId, host, port, addresses)
         }
@@ -100,39 +93,102 @@ class HttpClientMetadataSource(
         }
     }
 
-    private fun fetchViaProxy(client: HttpClient, clientId: URI): String {
-        val request = HttpRequest.newBuilder(clientId)
-            .timeout(TIMEOUT)
-            .header("Accept", "application/json")
-            .GET()
-            .build()
-        val response = try {
-            client.send(request, HttpResponse.BodyHandlers.ofInputStream())
+    private fun fetchViaProxy(proxy: OutboundProxy, host: String, port: Int, target: String): String {
+        val deadlineNanos = System.nanoTime() + TIMEOUT.toNanos()
+        return try {
+            val tunnel = openProxyTunnel(proxy, host, port, deadlineNanos)
+            executeHttpsGet(tunnel, host, port, target, deadlineNanos)
+        } catch (e: OAuthException) {
+            throw e
         } catch (e: IOException) {
+            logger.warn(
+                "OAuth metadata fetch for {} via proxy {} failed: {}",
+                host,
+                proxy,
+                e.message ?: e::class.simpleName
+            )
             throw invalid("client metadata could not be fetched")
         }
-        return response.body().use { stream ->
-            if (response.statusCode() != 200) throw invalid("client metadata answered ${response.statusCode()}")
-            val bytes = stream.readNBytes(MAX_BYTES + 1)
-            if (bytes.size > MAX_BYTES) throw invalid("client metadata is larger than $MAX_BYTES bytes")
-            bytes.toString(Charsets.UTF_8)
+    }
+
+    private fun openProxyTunnel(
+        proxy: OutboundProxy,
+        targetHost: String,
+        targetPort: Int,
+        deadlineNanos: Long
+    ): Socket {
+        val rawSocket = Socket()
+        var proxySocket: Socket = rawSocket
+        try {
+            rawSocket.connect(InetSocketAddress(proxy.host, proxy.port), remainingTimeoutMs(deadlineNanos))
+            if (proxy.tls) {
+                proxySocket = wrapTls(rawSocket, proxy.host, proxy.port, deadlineNanos)
+            }
+
+            val authority = "$targetHost:$targetPort"
+            val connectRequest = buildString {
+                append("CONNECT ").append(authority).append(" HTTP/1.1\r\n")
+                append("Host: ").append(authority).append("\r\n")
+                if (proxy.username != null) {
+                    val credentials = "${proxy.username}:${proxy.password.orEmpty()}"
+                    val encoded = Base64.getEncoder().encodeToString(credentials.toByteArray(Charsets.UTF_8))
+                    append("Proxy-Authorization: Basic ").append(encoded).append("\r\n")
+                }
+                append("\r\n")
+            }.toByteArray(Charsets.US_ASCII)
+
+            proxySocket.soTimeout = remainingTimeoutMs(deadlineNanos)
+            proxySocket.outputStream.write(connectRequest)
+            proxySocket.outputStream.flush()
+
+            // Read directly from the unbuffered stream so we never consume bytes
+            // belonging to the target server's TLS handshake after the blank line.
+            val input = proxySocket.inputStream
+            val statusLine = readHeaderLine(input, ::proxyHeaderTooLong)
+                ?: throw IOException("Proxy closed connection before CONNECT status")
+            val parts = statusLine.split(' ', limit = 3)
+            val statusCode = parts.takeIf { it.firstOrNull()?.startsWith("HTTP/1.") == true }
+                ?.getOrNull(1)?.toIntOrNull()
+                ?: throw IOException("Proxy returned malformed CONNECT status")
+            if (statusCode !in 200..299) {
+                throw IOException("Proxy CONNECT rejected with HTTP $statusCode")
+            }
+
+            var headerCount = 0
+            while (true) {
+                val line = readHeaderLine(input, ::proxyHeaderTooLong)
+                    ?: throw IOException("Proxy closed connection during CONNECT headers")
+                if (line.isEmpty()) break
+                if (++headerCount > MAX_HEADERS) {
+                    throw IOException("Proxy sent too many CONNECT response headers")
+                }
+            }
+
+            return proxySocket
+        } catch (e: Throwable) {
+            runCatching { proxySocket.close() }
+            if (proxySocket !== rawSocket) {
+                runCatching { rawSocket.close() }
+            }
+            throw e
         }
     }
 
     internal fun fetchDirectPinned(clientId: URI, host: String, port: Int, addresses: List<InetAddress>): String {
-        val path = clientId.rawPath?.takeIf { it.isNotEmpty() } ?: "/"
-        val target = clientId.rawQuery?.let { "$path?$it" } ?: path
-        if (hasLineBreak(host) || hasLineBreak(target)) {
-            throw invalid("client_id contains invalid characters")
-        }
-
-        val deadlineMs = System.currentTimeMillis() + TIMEOUT.toMillis()
+        val target = requestTarget(clientId, host)
+        val deadlineNanos = System.nanoTime() + TIMEOUT.toNanos()
 
         for (address in addresses) {
-            val remainingMs = (deadlineMs - System.currentTimeMillis()).toInt()
-            if (remainingMs <= 0) break
+            if (deadlineNanos - System.nanoTime() <= 0) break
             try {
-                return executePinnedHttpsGet(address, host, port, target, deadlineMs)
+                val rawSocket = Socket()
+                try {
+                    rawSocket.connect(InetSocketAddress(address, port), remainingTimeoutMs(deadlineNanos))
+                } catch (e: Throwable) {
+                    runCatching { rawSocket.close() }
+                    throw e
+                }
+                return executeHttpsGet(rawSocket, host, port, target, deadlineNanos)
             } catch (_: IOException) {
                 // Try the next resolved address within the shared deadline.
             }
@@ -141,33 +197,14 @@ class HttpClientMetadataSource(
         throw invalid("client metadata could not be fetched")
     }
 
-    private fun executePinnedHttpsGet(
-        address: InetAddress,
+    private fun executeHttpsGet(
+        transportSocket: Socket,
         host: String,
         port: Int,
         target: String,
-        deadlineMs: Long
+        deadlineNanos: Long
     ): String {
-        val rawSocket = Socket()
-        val sslSocket = try {
-            val connectTimeout = (deadlineMs - System.currentTimeMillis()).toInt().coerceAtLeast(1)
-            rawSocket.connect(InetSocketAddress(address, port), connectTimeout)
-            rawSocket.soTimeout = (deadlineMs - System.currentTimeMillis()).toInt().coerceAtLeast(1)
-            sslSocketFactory.createSocket(rawSocket, host, port, true) as SSLSocket
-        } catch (e: Throwable) {
-            runCatching { rawSocket.close() }
-            throw e
-        }
-        sslSocket.use { socket ->
-            socket.soTimeout = (deadlineMs - System.currentTimeMillis()).toInt().coerceAtLeast(1)
-            socket.sslParameters = socket.sslParameters.apply {
-                endpointIdentificationAlgorithm = "HTTPS"
-                if (!isIpLiteral(host)) {
-                    serverNames = listOf(SNIHostName(host))
-                }
-            }
-            socket.startHandshake()
-
+        wrapTls(transportSocket, host, port, deadlineNanos).use { socket ->
             val requestBytes = buildString {
                 append("GET ").append(target).append(" HTTP/1.1\r\n")
                 append("Host: ").append(host).append("\r\n")
@@ -175,11 +212,37 @@ class HttpClientMetadataSource(
                 append("Accept-Encoding: identity\r\n")
                 append("Connection: close\r\n\r\n")
             }.toByteArray(Charsets.US_ASCII)
+            socket.soTimeout = remainingTimeoutMs(deadlineNanos)
             socket.outputStream.write(requestBytes)
             socket.outputStream.flush()
 
             val input = BufferedInputStream(socket.inputStream, 4096)
             return readHttpResponse(input)
+        }
+    }
+
+    private fun wrapTls(socket: Socket, host: String, port: Int, deadlineNanos: Long): SSLSocket {
+        val sslSocket = try {
+            socket.soTimeout = remainingTimeoutMs(deadlineNanos)
+            sslSocketFactory.createSocket(socket, host, port, true) as SSLSocket
+        } catch (e: Throwable) {
+            runCatching { socket.close() }
+            throw e
+        }
+        try {
+            sslSocket.soTimeout = remainingTimeoutMs(deadlineNanos)
+            sslSocket.sslParameters = sslSocket.sslParameters.apply {
+                endpointIdentificationAlgorithm = "HTTPS"
+                applicationProtocols = arrayOf("http/1.1")
+                if (!isIpLiteral(host)) {
+                    serverNames = listOf(SNIHostName(host))
+                }
+            }
+            sslSocket.startHandshake()
+            return sslSocket
+        } catch (e: Throwable) {
+            runCatching { sslSocket.close() }
+            throw e
         }
     }
 
@@ -244,29 +307,38 @@ class HttpClientMetadataSource(
         return out.toByteArray()
     }
 
-    private fun readHeaderLine(input: InputStream): String? {
+    private fun readHeaderLine(
+        input: InputStream,
+        onTooLong: () -> Nothing = { throw invalid("client metadata header line too long") }
+    ): String? {
         val out = ByteArrayOutputStream()
         while (true) {
             val b = input.read()
             if (b == -1) return if (out.size() == 0) null else out.toString(Charsets.ISO_8859_1)
             if (b == '\n'.code) break
             if (b != '\r'.code) {
-                if (out.size() >= MAX_HEADER_LINE_BYTES) throw invalid("client metadata header line too long")
+                if (out.size() >= MAX_HEADER_LINE_BYTES) onTooLong()
                 out.write(b)
             }
         }
         return out.toString(Charsets.ISO_8859_1)
     }
 
-    private fun HttpClient.Builder.useProxy(proxy: OutboundProxy) {
-        proxy(ProxySelector.of(InetSocketAddress.createUnresolved(proxy.host, proxy.port)))
-        if (proxy.username == null) return
-        // Basic credentials for an HTTPS tunnel also need ALLOW_PROXY_TUNNEL_BASIC_AUTH (Application.kt).
-        val credentials = PasswordAuthentication(proxy.username, proxy.password.orEmpty().toCharArray())
-        authenticator(object : Authenticator() {
-            override fun getPasswordAuthentication(): PasswordAuthentication? =
-                credentials.takeIf { requestorType == RequestorType.PROXY }
-        })
+    private fun proxyHeaderTooLong(): Nothing = throw IOException("Proxy CONNECT header line too long")
+
+    private fun requestTarget(clientId: URI, host: String): String {
+        val path = clientId.rawPath?.takeIf { it.isNotEmpty() } ?: "/"
+        val target = clientId.rawQuery?.let { "$path?$it" } ?: path
+        if (hasLineBreak(host) || hasLineBreak(target)) {
+            throw invalid("client_id contains invalid characters")
+        }
+        return target
+    }
+
+    private fun remainingTimeoutMs(deadlineNanos: Long): Int {
+        val remainingNanos = deadlineNanos - System.nanoTime()
+        if (remainingNanos <= 0) throw SocketTimeoutException("Request timed out")
+        return TimeUnit.NANOSECONDS.toMillis(remainingNanos).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
     }
 
     private fun invalid(description: String) = OAuthException("invalid_client", description)
@@ -274,7 +346,7 @@ class HttpClientMetadataSource(
     private fun hasLineBreak(value: String): Boolean = value.any { it == '\r' || it == '\n' }
 
     private fun isIpLiteral(host: String): Boolean =
-        host.startsWith('[') || host.all { it in '0'..'9' || it == '.' }
+        host.startsWith('[') || host.contains(':') || host.all { it in '0'..'9' || it == '.' }
 
     companion object {
         private val TIMEOUT: Duration = Duration.ofSeconds(5)
