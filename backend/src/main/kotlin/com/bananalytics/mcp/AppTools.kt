@@ -1,12 +1,20 @@
 package com.bananalytics.mcp
 
+import com.bananalytics.config.AppConfig
 import com.bananalytics.config.AppPermissions
+import com.bananalytics.config.BadRequestException
+import com.bananalytics.config.NotFoundException
 import com.bananalytics.config.dbIO
 import com.bananalytics.models.AppVersionResponse
 import com.bananalytics.repositories.ApiKeyRepository
 import com.bananalytics.repositories.AppAccessRepository
+import com.bananalytics.repositories.TransferDirection
+import com.bananalytics.repositories.TransferKind
+import com.bananalytics.repositories.TransferTokenRepository
 import com.bananalytics.repositories.VersionRepository
+import com.bananalytics.routes.toSafeFilename
 import com.bananalytics.services.AccessService
+import io.ktor.http.HttpHeaders
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -121,5 +129,53 @@ internal fun Server.appTools(userId: UUID) {
             McpApiKey(it.id, it.name, it.scope, it.keyPrefix, it.lastUsedAt, it.revokedAt, it.createdAt)
         }
         toolResult(keys)
+    }
+
+    tool(
+        name = "request_download",
+        description = "Prepares a one-time download of a version's file: its R8/ProGuard `mapping` (plain text " +
+            "mapping.txt) or its `apk`. Fetch the file yourself with the returned command; files never go " +
+            "through tool results. The token works once, for ${TransferTokenRepository.LIFETIME.toMinutes()} minutes.",
+        schema = schema {
+            string("app_id", "App ID from list_apps.", required = true)
+            integer("version_code", "The version to download from.", required = true)
+            string("kind", "Which file to download.", required = true, enum = TransferKind.WIRE)
+        },
+        annotations = READ_ONLY
+    ) { args ->
+        val appId = args.uuid("app_id")
+        val versionCode = args.requiredLong("version_code")
+        val kind = args.requiredChoice("kind", TransferKind.WIRE).let { wire -> TransferKind.entries.first { it.wire == wire } }
+        val version = when (kind) {
+            TransferKind.MAPPING -> {
+                AppPermissions.requireAnalytics(appId, userId)
+                val v = requireVersion(appId, versionCode)
+                if (!v.hasMapping) throw BadRequestException("No mapping uploaded for version $versionCode")
+                v
+            }
+            TransferKind.APK -> {
+                val role = AppPermissions.requireAccess(appId, userId)
+                val v = requireVersion(appId, versionCode)
+                if (role == "tester" && !v.publishedForTesters) throw NotFoundException("Version $versionCode not found")
+                if (!v.hasApk) throw BadRequestException("No APK uploaded for version $versionCode")
+                v
+            }
+        }
+        val download = dbIO {
+            TransferTokenRepository.create(appId, UUID.fromString(version.id), kind, TransferDirection.DOWNLOAD, userId)
+        }
+        val url = "${AppConfig.baseUrl}/api/v1/downloads"
+        val authorization = "Bearer ${download.token}"
+        val filename = if (kind == TransferKind.APK) version.apkFilename.toSafeFilename() else "mapping-${version.versionCode}.txt"
+        toolResult(
+            McpTransfer(
+                url = url,
+                method = "GET",
+                headers = mapOf(HttpHeaders.Authorization to authorization),
+                filename = filename,
+                expiresAt = download.expiresAt.toString(),
+                example = "curl --fail-with-body -H '${HttpHeaders.Authorization}: $authorization' -o '$filename' $url"
+            )
+        )
     }
 }

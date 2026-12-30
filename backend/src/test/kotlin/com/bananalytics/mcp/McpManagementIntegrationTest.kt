@@ -34,29 +34,48 @@ class McpManagementIntegrationTest {
         "revoke_api_key", "delete_version", "delete_crash_group"
     )
 
-    /** What request_upload hands out: where to send the file and the header that authorizes it. */
-    private data class Upload(val path: String, val authorization: String)
+    /** What request_upload / request_download hands out: where to transfer the file and the header that authorizes it. */
+    private data class Transfer(val path: String, val authorization: String, val filename: String? = null)
 
-    private suspend fun ApplicationTestBuilder.upload(target: Upload, body: ByteArray): HttpResponse =
+    private suspend fun ApplicationTestBuilder.upload(target: Transfer, body: ByteArray): HttpResponse =
         client.put(target.path) {
             header(HttpHeaders.Authorization, target.authorization)
             setBody(body)
         }
 
-    private suspend fun ApplicationTestBuilder.uploadLink(token: String, versionCode: Int, kind: String): Upload {
+    private suspend fun ApplicationTestBuilder.download(target: Transfer): HttpResponse =
+        client.get(target.path) {
+            header(HttpHeaders.Authorization, target.authorization)
+        }
+
+    private suspend fun ApplicationTestBuilder.uploadLink(token: String, versionCode: Int, kind: String): Transfer {
         val upload = callOk(token, "request_upload", args("app_id" to app, "version_code" to versionCode, "kind" to kind)).jsonObject
         assertEquals("PUT", upload.getValue("method").jsonPrimitive.content)
         val authorization = upload.getValue("headers").jsonObject.getValue("Authorization").jsonPrimitive.content
         // The token travels in the header only, never in the URL that access logs record.
         assertFalse(upload.getValue("url").jsonPrimitive.content.contains("bnu_"))
         assertTrue(upload.getValue("example").jsonPrimitive.content.contains(authorization))
-        return Upload(upload.getValue("url").jsonPrimitive.content.removePrefix(AppConfig.baseUrl), authorization)
+        return Transfer(upload.getValue("url").jsonPrimitive.content.removePrefix(AppConfig.baseUrl), authorization)
+    }
+
+    private suspend fun ApplicationTestBuilder.downloadLink(token: String, versionCode: Int, kind: String): Transfer {
+        val transfer = callOk(token, "request_download", args("app_id" to app, "version_code" to versionCode, "kind" to kind)).jsonObject
+        assertEquals("GET", transfer.getValue("method").jsonPrimitive.content)
+        val authorization = transfer.getValue("headers").jsonObject.getValue("Authorization").jsonPrimitive.content
+        assertTrue(authorization.startsWith("Bearer bnd_"))
+        assertFalse(transfer.getValue("url").jsonPrimitive.content.contains("bnd_"))
+        assertTrue(transfer.getValue("example").jsonPrimitive.content.contains(authorization))
+        return Transfer(
+            path = transfer.getValue("url").jsonPrimitive.content.removePrefix(AppConfig.baseUrl),
+            authorization = authorization,
+            filename = transfer["filename"]?.jsonPrimitive?.content
+        )
     }
 
     @Test fun `each access level offers its own tools`() = testApplication {
         api()
         val read = toolNames(mcpToken("admin"))
-        assertTrue(read.containsAll(listOf("list_members", "list_api_keys")))
+        assertTrue(read.containsAll(listOf("list_members", "list_api_keys", "request_download")))
         assertTrue(read.none { it in setupTools || it in manageTools })
 
         val write = toolNames(mcpToken("admin", TokenAccess.WRITE))
@@ -134,15 +153,82 @@ class McpManagementIntegrationTest {
         callOk(token, "create_version", args("app_id" to app, "version_code" to 7))
 
         val expired = uploadLink(token, 7, "mapping")
-        TestDatabase.sql("UPDATE upload_tokens SET expires_at = NOW() - INTERVAL '1 second'")
+        TestDatabase.sql("UPDATE transfer_tokens SET expires_at = NOW() - INTERVAL '1 second'")
         assertEquals(HttpStatusCode.Unauthorized, upload(expired, "x".toByteArray()).status)
 
         val demoted = uploadLink(token, 7, "mapping")
         TestDatabase.sql("UPDATE app_access SET role = 'viewer'")
         assertEquals(HttpStatusCode.Forbidden, upload(demoted, "x".toByteArray()).status)
         assertFalse(VersionRepository.findByAppAndVersionCode(app, 7)!!.hasMapping)
-        assertEquals(HttpStatusCode.Unauthorized, upload(Upload("/api/v1/uploads", "Bearer bnu_unknown"), "x".toByteArray()).status)
+        assertEquals(HttpStatusCode.Unauthorized, upload(Transfer("/api/v1/uploads", "Bearer bnu_unknown"), "x".toByteArray()).status)
         assertEquals(HttpStatusCode.Unauthorized, client.put("/api/v1/uploads") { setBody("x") }.status)
+    }
+
+    @Test fun `a read token downloads mappings and APKs through one-time links with live role checks`() = testApplication {
+        api()
+        val admin = mcpToken("admin", TokenAccess.WRITE)
+        val viewer = mcpToken("viewer", TokenAccess.READ)
+        val tester = mcpToken("tester", TokenAccess.READ)
+
+        callOk(admin, "create_version", args("app_id" to app, "version_code" to 7, "version_name" to "1.0"))
+        assertEquals("No mapping uploaded for version 7" to true, call(viewer, "request_download", args("app_id" to app, "version_code" to 7, "kind" to "mapping")))
+        assertEquals("No APK uploaded for version 7" to true, call(viewer, "request_download", args("app_id" to app, "version_code" to 7, "kind" to "apk")))
+
+        val mappingText = "com.example.Real -> a.b:\n    void run() -> a\n"
+        assertEquals(HttpStatusCode.OK, upload(uploadLink(admin, 7, "mapping"), mappingText.toByteArray()).status)
+        val apkBytes = apkFixture(0).let { file -> try { file.readBytes() } finally { file.delete() } }
+        assertEquals(HttpStatusCode.OK, upload(uploadLink(admin, 7, "apk"), apkBytes).status)
+
+        // Viewer with a read-only token downloads both the mapping and the APK.
+        val mappingTransfer = downloadLink(viewer, 7, "mapping")
+        assertEquals("mapping-7.txt", mappingTransfer.filename)
+        // A download token must not work on PUT /uploads, and failing there must not consume it.
+        assertEquals(HttpStatusCode.Unauthorized, upload(Transfer("/api/v1/uploads", mappingTransfer.authorization), "x".toByteArray()).status)
+        val mappingResponse = download(mappingTransfer)
+        assertEquals(HttpStatusCode.OK, mappingResponse.status)
+        assertEquals(listOf("no-store"), mappingResponse.headers.getAll(HttpHeaders.CacheControl))
+        assertTrue(mappingResponse.headers[HttpHeaders.ContentDisposition]!!.contains("mapping-7.txt"))
+        assertEquals(mappingText, mappingResponse.bodyAsText())
+        // One-time use: a second GET is refused.
+        assertEquals(HttpStatusCode.Unauthorized, download(mappingTransfer).status)
+
+        // An upload token must not work on GET /downloads, and failing there must not consume it.
+        val uploadTransfer = uploadLink(admin, 7, "mapping")
+        assertEquals(HttpStatusCode.Unauthorized, download(Transfer("/api/v1/downloads", uploadTransfer.authorization)).status)
+        assertEquals(HttpStatusCode.OK, upload(uploadTransfer, mappingText.toByteArray()).status)
+
+        val apkTransfer = downloadLink(viewer, 7, "apk")
+        assertEquals("test.app-7.apk", apkTransfer.filename)
+        val apkResponse = download(apkTransfer)
+        assertEquals(HttpStatusCode.OK, apkResponse.status)
+        assertContentEquals(apkBytes, apkResponse.readRawBytes())
+
+        // Testers never get mappings, and only get published APKs.
+        assertEquals("Analytics access required" to true, call(tester, "request_download", args("app_id" to app, "version_code" to 7, "kind" to "mapping")))
+        assertEquals("Version 7 not found" to true, call(tester, "request_download", args("app_id" to app, "version_code" to 7, "kind" to "apk")))
+
+        callOk(admin, "update_version", args("app_id" to app, "version_code" to 7, "published_for_testers" to true))
+        val testerApk = downloadLink(tester, 7, "apk")
+        val testerApkResponse = download(testerApk)
+        assertEquals(HttpStatusCode.OK, testerApkResponse.status)
+        assertContentEquals(apkBytes, testerApkResponse.readRawBytes())
+
+        // Unpublishing after minting revokes the pending tester download.
+        val revokedPublish = downloadLink(tester, 7, "apk")
+        callOk(admin, "update_version", args("app_id" to app, "version_code" to 7, "published_for_testers" to false))
+        assertEquals(HttpStatusCode.NotFound, download(revokedPublish).status)
+
+        // Expiry and live role demotion are enforced at download time.
+        val expired = downloadLink(viewer, 7, "mapping")
+        TestDatabase.sql("UPDATE transfer_tokens SET expires_at = NOW() - INTERVAL '1 second'")
+        assertEquals(HttpStatusCode.Unauthorized, download(expired).status)
+
+        val demoted = downloadLink(viewer, 7, "mapping")
+        TestDatabase.sql("UPDATE app_access SET role = 'tester' WHERE role = 'viewer'")
+        assertEquals(HttpStatusCode.Forbidden, download(demoted).status)
+
+        assertEquals(HttpStatusCode.Unauthorized, download(Transfer("/api/v1/downloads", "Bearer bnd_unknown")).status)
+        assertEquals(HttpStatusCode.Unauthorized, client.get("/api/v1/downloads").status)
     }
 
     @Test fun `members are managed without ever losing the last admin`() = testApplication {

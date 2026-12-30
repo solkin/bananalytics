@@ -3,6 +3,7 @@ package com.bananalytics.services
 import com.bananalytics.config.BadRequestException
 import com.bananalytics.config.PayloadTooLargeException
 import com.bananalytics.routes.toStoredMapping
+import com.bananalytics.support.TestStorage
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -104,6 +105,26 @@ class ApkAndMappingSecurityTest {
         assertEquals(100_000, StorageService.decompressMappingBounded(gzipped, 100_000).length)
         assertFailsWith<PayloadTooLargeException> {
             StorageService.decompressMappingBounded(gzipped, 10_000)
+        }
+    }
+
+    @Test fun `openMapping streams plain and gzipped mappings while enforcing the uncompressed ceiling`() {
+        TestStorage.start()
+        try {
+            val plain = "com.example.App -> a.a:\n"
+            TestStorage.objects["mappings/plain.txt"] = plain.toByteArray()
+            assertEquals(plain, StorageService.openMapping("mappings/plain.txt")!!.use { it.readBytes().toString(Charsets.UTF_8) })
+
+            val baos = ByteArrayOutputStream()
+            GZIPOutputStream(baos).use { it.write("a".repeat(100_000).toByteArray()) }
+            TestStorage.objects["mappings/large.txt.gz"] = baos.toByteArray()
+            assertEquals(100_000, StorageService.openMapping("mappings/large.txt.gz", maxBytes = 100_000)!!.use { it.readBytes().size })
+            assertFailsWith<PayloadTooLargeException> {
+                StorageService.openMapping("mappings/large.txt.gz", maxBytes = 10_000)!!.use { it.readBytes() }
+            }
+            assertNull(StorageService.openMapping("mappings/missing.txt.gz"))
+        } finally {
+            TestStorage.stop()
         }
     }
 

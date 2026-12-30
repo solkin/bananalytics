@@ -123,6 +123,38 @@ object StorageService {
         }
     }
 
+    /**
+     * Opens a mapping for streaming as plain UTF-8 text; the caller must close
+     * the stream. Gzipped mappings are decompressed on the fly and capped at
+     * [maxBytes] to guard against gzip bombs without buffering the whole file
+     * in heap.
+     */
+    fun openMapping(key: String, maxBytes: Long = MAX_UNCOMPRESSED_MAPPING_BYTES): InputStream? {
+        val raw = try {
+            s3Client.getObject(
+                GetObjectRequest.builder()
+                    .bucket(bucketName)
+                    .key(key)
+                    .overrideConfiguration(largeUploadTimeouts)
+                    .build()
+            )
+        } catch (e: NoSuchKeyException) {
+            return null
+        }
+
+        val decoded = if (key.endsWith(GZIP_SUFFIX)) {
+            try {
+                GZIPInputStream(raw)
+            } catch (e: Throwable) {
+                raw.close()
+                throw e
+            }
+        } else {
+            raw
+        }
+        return BoundedInputStream(decoded, maxBytes)
+    }
+
     internal fun decompressMappingBounded(gzipBytes: ByteArray, maxBytes: Long): String {
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(64 * 1024)
@@ -287,6 +319,36 @@ object StorageService {
         } catch (e: Exception) {
             // Database deletion should not be held hostage by unavailable object storage.
             logger.warn("Failed to delete {} object(s) from storage: {}", keys.size, e.message)
+        }
+    }
+
+    private class BoundedInputStream(
+        private val delegate: InputStream,
+        private val maxBytes: Long
+    ) : InputStream() {
+        private var total = 0L
+
+        override fun read(): Int {
+            val byte = delegate.read()
+            if (byte >= 0) account(1)
+            return byte
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val read = delegate.read(b, off, len)
+            if (read > 0) account(read.toLong())
+            return read
+        }
+
+        override fun close() = delegate.close()
+
+        private fun account(bytes: Long) {
+            total += bytes
+            if (total > maxBytes) {
+                throw PayloadTooLargeException(
+                    "Mapping file exceeds the ${maxBytes / (1024 * 1024)} MB limit"
+                )
+            }
         }
     }
 }

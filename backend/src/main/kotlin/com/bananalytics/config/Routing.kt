@@ -164,8 +164,8 @@ fun Application.configureRouting(
             // Release publishing from CI (authenticated by an upload-scoped API key)
             releaseRoutes()
 
-            // Files agents upload (authenticated by a one-time upload token)
-            uploadRoutes()
+            // Files agents upload or download (authenticated by a one-time transfer token)
+            transferRoutes()
 
             // OAuth clients registering and redeeming grants (authenticated per RFC 6749)
             oauth?.let { oauthClientRoutes(it, rateLimiter) }

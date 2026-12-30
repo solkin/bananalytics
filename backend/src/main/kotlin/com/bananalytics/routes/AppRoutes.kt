@@ -554,20 +554,7 @@ fun Route.appRoutes() {
 
             call.requireAnalyticsAccess(appId, user)
 
-            val version = dbIO { VersionRepository.findById(appId, versionId) }
-                ?: throw NotFoundException("Version not found")
-
-            val mappingContent = dbIO { VersionRepository.getMappingContent(appId, version.versionCode) }
-                ?: throw NotFoundException("Mapping not found")
-
-            call.response.header(
-                HttpHeaders.ContentDisposition,
-                ContentDisposition.Attachment.withParameter(
-                    ContentDisposition.Parameters.FileName,
-                    "mapping-${version.versionCode}.txt"
-                ).toString()
-            )
-            call.respondText(mappingContent, ContentType.Text.Plain)
+            call.respondMapping(appId, versionId)
         }
 
         // Update version mute settings (legacy, for backwards compatibility)

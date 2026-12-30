@@ -6,8 +6,9 @@ import com.bananalytics.config.BadRequestException
 import com.bananalytics.config.NotFoundException
 import com.bananalytics.config.dbIO
 import com.bananalytics.repositories.ApiKeyRepository
-import com.bananalytics.repositories.UploadKind
-import com.bananalytics.repositories.UploadTokenRepository
+import com.bananalytics.repositories.TransferDirection
+import com.bananalytics.repositories.TransferKind
+import com.bananalytics.repositories.TransferTokenRepository
 import com.bananalytics.repositories.VersionRepository
 import com.bananalytics.services.ApiKeyService
 import com.bananalytics.services.AppService
@@ -48,16 +49,6 @@ private data class McpCreatedKey(
 private data class McpDownloadLink(
     @SerialName("download_url") val downloadUrl: String,
     @SerialName("expires_at") val expiresAt: String
-)
-
-@Serializable
-private data class McpUpload(
-    val url: String,
-    val method: String,
-    /** The body is the file itself. */
-    val headers: Map<String, String>,
-    @SerialName("expires_at") val expiresAt: String,
-    val example: String
 )
 
 /**
@@ -190,25 +181,25 @@ internal fun Server.setupTools(userId: UUID, canManage: Boolean) {
         description = "Prepares a one-time upload of a version's file: its R8/ProGuard `mapping` " +
             "(mapping.txt, plain or gzipped) or its `apk`. Send the file yourself with the returned command, " +
             "e.g. from the project's build/outputs; it never goes through tool arguments. The token works once, " +
-            "for ${UploadTokenRepository.LIFETIME.toMinutes()} minutes. Requires the admin role in the app.",
+            "for ${TransferTokenRepository.LIFETIME.toMinutes()} minutes. Requires the admin role in the app.",
         schema = schema {
             string("app_id", "App ID from list_apps.", required = true)
             integer("version_code", "The version the file belongs to; create_version adds a missing one.", required = true)
-            string("kind", "Which file to upload.", required = true, enum = UploadKind.WIRE)
+            string("kind", "Which file to upload.", required = true, enum = TransferKind.WIRE)
         },
         annotations = ADDITIVE_WRITE
     ) { args ->
         val appId = args.uuid("app_id")
         val versionCode = args.requiredLong("version_code")
-        val kind = args.requiredChoice("kind", UploadKind.WIRE).let { wire -> UploadKind.entries.first { it.wire == wire } }
+        val kind = args.requiredChoice("kind", TransferKind.WIRE).let { wire -> TransferKind.entries.first { it.wire == wire } }
         AppPermissions.requireAdmin(appId, userId)
         val versionId = UUID.fromString(requireVersion(appId, versionCode).id)
-        val upload = dbIO { UploadTokenRepository.create(appId, versionId, kind, userId) }
+        val upload = dbIO { TransferTokenRepository.create(appId, versionId, kind, TransferDirection.UPLOAD, userId) }
         val url = "${AppConfig.baseUrl}/api/v1/uploads"
         val authorization = "Bearer ${upload.token}"
-        val file = if (kind == UploadKind.APK) "path/to/app.apk" else "path/to/mapping.txt"
+        val file = if (kind == TransferKind.APK) "path/to/app.apk" else "path/to/mapping.txt"
         toolResult(
-            McpUpload(
+            McpTransfer(
                 url = url,
                 method = "PUT",
                 headers = mapOf(HttpHeaders.Authorization to authorization),

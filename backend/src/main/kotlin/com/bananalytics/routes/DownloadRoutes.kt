@@ -9,6 +9,7 @@ import io.ktor.server.application.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.util.*
 
@@ -42,15 +43,57 @@ internal suspend fun ApplicationCall.respondApk(appId: UUID, versionId: UUID) {
     val stream = dbIO { VersionRepository.openApk(appId, versionId) }
         ?: throw NotFoundException("APK not found")
 
-    response.header(
-        HttpHeaders.ContentDisposition,
-        ContentDisposition.Attachment.withParameter(
-            ContentDisposition.Parameters.FileName,
-            apkInfo.third ?: "app.apk"
-        ).toString()
-    )
-    respondOutputStream(APK_CONTENT_TYPE, contentLength = apkInfo.second) {
-        val out = this
-        withContext(Dispatchers.IO) { stream.use { it.copyTo(out) } }
+    var handedOff = false
+    try {
+        response.header(
+            HttpHeaders.ContentDisposition,
+            ContentDisposition.Attachment.withParameter(
+                ContentDisposition.Parameters.FileName,
+                apkInfo.third ?: "app.apk"
+            ).toString()
+        )
+        respondOutputStream(APK_CONTENT_TYPE, contentLength = apkInfo.second) {
+            handedOff = true
+            val out = this
+            withContext(Dispatchers.IO) { stream.use { it.copyTo(out) } }
+        }
+    } catch (e: Throwable) {
+        if (!handedOff) withContext(NonCancellable + Dispatchers.IO) { stream.close() }
+        throw e
+    }
+}
+
+/**
+ * Serves a version's R8/ProGuard mapping as plain UTF-8 text, streaming and
+ * decompressing on the fly so large mappings never sit in heap.
+ */
+internal suspend fun ApplicationCall.respondMapping(appId: UUID, versionId: UUID) {
+    val (versionCode, mappingPath) = dbIO { VersionRepository.getMappingInfo(appId, versionId) }
+        ?: throw NotFoundException("Version not found")
+    if (mappingPath == null) {
+        throw NotFoundException("Mapping not found")
+    }
+
+    val stream = dbIO { VersionRepository.openMapping(mappingPath) }
+        ?: throw NotFoundException("Mapping not found")
+
+    var handedOff = false
+    try {
+        response.header(HttpHeaders.CacheControl, "no-store")
+        response.header(
+            HttpHeaders.ContentDisposition,
+            ContentDisposition.Attachment.withParameter(
+                ContentDisposition.Parameters.FileName,
+                "mapping-$versionCode.txt"
+            ).toString()
+        )
+        respondOutputStream(ContentType.Text.Plain.withCharset(Charsets.UTF_8)) {
+            handedOff = true
+            val out = this
+            withContext(Dispatchers.IO) { stream.use { it.copyTo(out) } }
+        }
+    } catch (e: Throwable) {
+        if (!handedOff) withContext(NonCancellable + Dispatchers.IO) { stream.close() }
+        throw e
     }
 }

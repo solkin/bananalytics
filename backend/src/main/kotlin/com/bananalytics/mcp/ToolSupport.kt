@@ -13,6 +13,8 @@ import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import io.modelcontextprotocol.kotlin.sdk.types.ToolAnnotations
 import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 import org.slf4j.LoggerFactory
 import java.time.LocalDate
@@ -20,6 +22,17 @@ import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeParseException
 import java.util.UUID
+
+/** One-time HTTP file transfer instructions returned by request_upload and request_download. */
+@Serializable
+internal data class McpTransfer(
+    val url: String,
+    val method: String,
+    val headers: Map<String, String>,
+    val filename: String? = null,
+    @SerialName("expires_at") val expiresAt: String,
+    val example: String
+)
 
 private val logger = LoggerFactory.getLogger("McpTools")
 

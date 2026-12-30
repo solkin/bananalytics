@@ -76,8 +76,15 @@ object VersionRepository {
             .singleOrNull()?.get(AppVersions.mappingPath)
     }
 
-    fun getMappingContent(appId: UUID, versionCode: Long): String? =
-        getMappingPath(appId, versionCode)?.let { StorageService.getMappingByKey(it) }
+    fun getMappingInfo(appId: UUID, id: UUID): Pair<Long, String?>? = transaction {
+        AppVersions.select(AppVersions.versionCode, AppVersions.mappingPath)
+            .where { (AppVersions.id eq id) and (AppVersions.appId eq appId) }
+            .singleOrNull()
+            ?.let { it[AppVersions.versionCode] to it[AppVersions.mappingPath] }
+    }
+
+    /** Opens the stored mapping as plain UTF-8 text for streaming; the caller must close the stream. */
+    fun openMapping(mappingPath: String): InputStream? = StorageService.openMapping(mappingPath)
 
     /** A version created by hand in the UI; its APK, if any, is uploaded after. */
     fun create(

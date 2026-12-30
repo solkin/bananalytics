@@ -9,38 +9,64 @@ import com.bananalytics.config.bearerToken
 import com.bananalytics.config.dbIO
 import com.bananalytics.models.AppVersionResponse
 import com.bananalytics.repositories.AppRepository
-import com.bananalytics.repositories.UploadGrant
-import com.bananalytics.repositories.UploadKind
-import com.bananalytics.repositories.UploadTokenRepository
+import com.bananalytics.repositories.TransferDirection
+import com.bananalytics.repositories.TransferGrant
+import com.bananalytics.repositories.TransferKind
+import com.bananalytics.repositories.TransferTokenRepository
 import com.bananalytics.repositories.VersionRepository
 import com.bananalytics.services.ApkManifestParser
+import io.ktor.http.HttpHeaders
 import io.ktor.server.application.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 
 /**
- * Where agents upload files. An agent gets an upload token over MCP and PUTs
- * one file as the request body (`curl -T`), so the file never passes through
- * the model. The token rides in `Authorization` rather than in the URL, which
- * keeps it out of access logs. The upload acts for the person who created it.
+ * Where agents upload and download files. An agent gets a one-time transfer
+ * token over MCP and transfers one file directly (`curl -T` / `curl -o`), so
+ * the file never passes through the model. The token rides in `Authorization`
+ * rather than in the URL, which keeps it out of access logs. Every transfer
+ * acts with the current role of the person who created the token.
  */
-fun Route.uploadRoutes() {
+fun Route.transferRoutes() {
     put("/uploads") {
         val token = call.request.bearerToken() ?: throw UnauthorizedException("Upload token required")
-        val grant = dbIO { UploadTokenRepository.claim(token) }
+        val grant = dbIO { TransferTokenRepository.claim(token, TransferDirection.UPLOAD) }
             ?: throw UnauthorizedException("Upload token is invalid, expired or already used; request a new one")
         // A token outlives nothing: its maker must still be an admin when it is used.
         AppPermissions.requireAdmin(grant.appId, grant.createdBy)
 
         val version = when (grant.kind) {
-            UploadKind.MAPPING -> call.uploadMapping(grant)
-            UploadKind.APK -> call.uploadApk(grant)
+            TransferKind.MAPPING -> call.uploadMapping(grant)
+            TransferKind.APK -> call.uploadApk(grant)
         }
         call.respond(version)
     }
+
+    get("/downloads") {
+        val token = call.request.bearerToken() ?: throw UnauthorizedException("Download token required")
+        val grant = dbIO { TransferTokenRepository.claim(token, TransferDirection.DOWNLOAD) }
+            ?: throw UnauthorizedException("Download token is invalid, expired or already used; request a new one")
+
+        when (grant.kind) {
+            TransferKind.MAPPING -> {
+                AppPermissions.requireAnalytics(grant.appId, grant.createdBy)
+                call.respondMapping(grant.appId, grant.versionId)
+            }
+            TransferKind.APK -> {
+                val role = AppPermissions.requireAccess(grant.appId, grant.createdBy)
+                if (role == "tester") {
+                    val version = dbIO { VersionRepository.findById(grant.appId, grant.versionId) }
+                        ?: throw NotFoundException("Version not found")
+                    if (!version.publishedForTesters) throw NotFoundException("Version not found")
+                }
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                call.respondApk(grant.appId, grant.versionId)
+            }
+        }
+    }
 }
 
-private suspend fun ApplicationCall.uploadMapping(grant: UploadGrant): AppVersionResponse {
+private suspend fun ApplicationCall.uploadMapping(grant: TransferGrant): AppVersionResponse {
     val mapping = receiveBodyFile(AppConfig.maxApkBytes, "Mapping file", ".tmp").toStoredMapping()
         ?: throw BadRequestException("Mapping file is empty")
     try {
@@ -54,7 +80,7 @@ private suspend fun ApplicationCall.uploadMapping(grant: UploadGrant): AppVersio
 }
 
 /** The APK must be a build of this app and, when its manifest says, of this version. */
-private suspend fun ApplicationCall.uploadApk(grant: UploadGrant): AppVersionResponse {
+private suspend fun ApplicationCall.uploadApk(grant: TransferGrant): AppVersionResponse {
     val apk = receiveBodyFile(AppConfig.maxApkBytes, "APK", ".apk")
     try {
         if (apk.length() == 0L) throw BadRequestException("APK file is empty")

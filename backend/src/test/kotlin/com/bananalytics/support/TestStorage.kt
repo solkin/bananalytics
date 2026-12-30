@@ -31,9 +31,14 @@ object TestStorage {
                 else -> ByteArray(0)
             }
             if (exchange.requestMethod == "HEAD") exchange.sendResponseHeaders(200, -1)
-            else {
-                exchange.sendResponseHeaders(if (response == null) 404 else 200, response?.size?.toLong() ?: -1)
-                response?.let { exchange.responseBody.write(it) }
+            else if (response == null) {
+                val err = "<Error><Code>NoSuchKey</Code></Error>".toByteArray()
+                exchange.responseHeaders.add("Content-Type", "application/xml")
+                exchange.sendResponseHeaders(404, err.size.toLong())
+                exchange.responseBody.write(err)
+            } else {
+                exchange.sendResponseHeaders(200, response.size.toLong())
+                exchange.responseBody.write(response)
             }
             exchange.close()
         }
